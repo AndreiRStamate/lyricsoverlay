@@ -1,46 +1,76 @@
-Lyrics for Mac
-==============
+# Lyrics Overlay
 
-Updating Lyrics  
------------------
-Quit Lyrics from the music note menu. Extract the new ZIP in Downloads, replacing the older source folder. Run this once.
+See the current lyric at the top of your Mac screen while YouTube or YouTube Music plays in Google Chrome. The overlay lets clicks pass through, so you can keep working or playing without switching windows.
 
-    bash ~/Downloads/LyricsMac/install.sh --update
+Lyrics is a native Swift and AppKit menu bar app. It uses [LRCLIB](https://lrclib.net/) for synced lyrics. No browser extension, Homebrew packages, or running terminal are needed after setup.
 
-The installer verifies the new build before moving the old app to a timestamped .app.backup folder in ~/Applications. To revert, quit the new app, move it aside, then rename that backup to Lyrics.app. Chrome automation permission may be requested again after an update.
+## Install
 
-Song Info
----------
-Open the music note menu and hover over Song Info. Playback and timing continue while either menu is open. Song Info refreshes with Chrome samples. The top section shows Chrome playback and the lower section shows the LRCLIB recording. A positive duration difference means the LRCLIB recording is longer. Copy Song Info copies the metadata and match details, without the lyric text.
+You need macOS 13 or later, Google Chrome, and Apple's Swift compiler. If you don't have the Xcode Command Line Tools, run `xcode-select --install` in Terminal and finish that installation first.
 
-One-time setup
---------------
-Use macOS 13 or later with Google Chrome and the Swift compiler. If you already compiled the script on this Mac, you should have everything you need.
+1. [Download the source ZIP](https://github.com/AndreiRStamate/lyricsoverlay/archive/refs/heads/main.zip) and extract it in Downloads.
+2. Open Terminal and run the following command.
 
-Stop the old Terminal version with Control-C to avoid two overlays. Extract the ZIP in Downloads and run this once in Terminal.
+   ```bash
+   bash ~/Downloads/lyricsoverlay-main/install.sh
+   ```
 
-    bash ~/Downloads/LyricsMac/install.sh
+3. In Chrome, enable **View → Developer → Allow JavaScript from Apple Events**.
+4. Play a song on YouTube or YouTube Music. Allow Lyrics to control Google Chrome when macOS asks.
 
-If you extracted it somewhere else, type bash followed by a space, drag install.sh into Terminal and press Return.
+The installer builds and tests the source, signs the app locally, and opens `~/Applications/Lyrics.app`. You can close Terminal. Look for the music note in the menu bar. Launch Lyrics again from Finder or Spotlight.
 
-The installer builds and tests the source, signs the app locally, installs it in your personal Applications folder and opens it. It needs no administrator privileges. The app is for this Mac and has no Developer ID signature or notarization. No files are installed in Chrome.
+If the folder name differs, type `bash` followed by a space in Terminal, drag `install.sh` into the window, and press Return.
 
-Using Lyrics
-------------
-Look for the music note in the menu bar. There is no Dock icon. Close Terminal and launch Lyrics.app from Finder or Spotlight whenever you like. Game Mode and timing are remembered. The initial setting is 500 ms early with Game Mode off.
+## Menu controls
 
-Enable View → Developer → Allow JavaScript from Apple Events in Chrome. When prompted, allow Lyrics to control Google Chrome. The app has its own permission, separate from Terminal. To review it, open System Settings → Privacy & Security → Automation.
+| Choose | What happens |
+| --- | --- |
+| Song Info | Compare the playing track with the selected LRCLIB recording. Check the album, record ID, duration difference and match status. |
+| Copy Song Info | Copy the metadata and match details from the Song Info submenu. |
+| Show Lyrics Early | Set the lead from 0 to 1 second. The default is 500 ms. |
+| Game Mode | Raise the overlay above more windows. For games that still cover it, try borderless mode. |
+| Pause Lyrics | Hide the overlay and stop checking Chrome. Music keeps playing. |
+| Quit Lyrics | Exit the app. |
 
-Lyrics checks Chrome tab URLs and reads YouTube and YouTube Music playback. Title and artist searches go to LRCLIB, including for regular videos that may not be songs. Pause Lyrics stops browser checks and hides the overlay. It does not pause your music. Quit Lyrics exits the app.
+Lyrics remembers Game Mode and timing. To launch automatically, add Lyrics to **Open at Login** in System Settings.
 
-Optional startup
-----------------
-To start automatically, add ~/Applications/Lyrics.app to Open at Login in System Settings. The installer does not change login items.
+## Privacy and permissions
 
-Troubleshooting
----------------
-If the music note is missing, open your home folder in Finder, then Applications → Lyrics. If the menu shows a song but there is no text, LRCLIB may have no matching synced lyrics. To see the debug log, first quit Lyrics from the menu, then run this in Terminal.
+Lyrics reads Chrome tab URLs to find YouTube playback. It runs JavaScript on matching pages to read the current title, artist and playback timing. It sends title and artist searches to LRCLIB. Ordinary YouTube videos can also trigger a search.
 
-    ~/Applications/Lyrics.app/Contents/MacOS/Lyrics -debug
+Chrome's Apple Events setting allows other apps with automation access to run JavaScript in Chrome. Review access in **System Settings → Privacy & Security → Automation**. The build is locally signed and has no Apple notarization.
 
-To uninstall, quit Lyrics and move ~/Applications/Lyrics.app to the Trash. The source folder and ZIP are not needed after installation.
+## Troubleshooting
+
+- **No lyrics appear.** Check **Song Info**. Lyrics requires synced timestamps, matching artist and title after normalization, and a recording duration less than eight seconds away from the video length. Intros, remixes and featured artists can prevent a match.
+- **The wrong track appears.** Pause other playing YouTube tabs. Check the video and recording IDs in **Song Info**.
+- **Chrome access was denied.** Review Automation permissions and Chrome's Apple Events setting. Terminal and the installed app have separate permissions.
+
+For diagnostic logs, quit Lyrics from the menu and run the app from Terminal.
+
+```bash
+~/Applications/Lyrics.app/Contents/MacOS/Lyrics -debug
+```
+
+Logs can include video titles and IDs. Review them before sharing.
+
+## Update or uninstall
+
+Quit Lyrics, download the latest source, and use the newly extracted folder. If it is named `lyricsoverlay-main` in Downloads, run the following command.
+
+```bash
+bash ~/Downloads/lyricsoverlay-main/install.sh --update
+```
+
+The installer verifies the new build before moving the old app to a timestamped `.app.backup` folder in `~/Applications`. To roll back, quit Lyrics, move the new app aside, and rename the backup to `Lyrics.app`. macOS may ask for Chrome permission again.
+
+To uninstall, quit Lyrics and move `~/Applications/Lyrics.app` to the Trash.
+
+## Performance
+
+In one informal Apple silicon test of an earlier command-line build, the Lyrics process used about 0.8% CPU during playback and 0.2% with YouTube idle. Its memory footprint went from 24.3 MB to 25.8 MB over an hour. These observations exclude Chrome's resource use. The current menu bar build has not been benchmarked separately.
+
+## License
+
+[MIT](LICENSE) covers the app source. Lyrics retrieved from LRCLIB are outside this license.
