@@ -1,4 +1,4 @@
-// Run with swift LyricsMusic.swift. Stop with Ctrl-C in Terminal.
+// Run with swift Lyrics.swift. Stop with Ctrl-C in Terminal.
 // Add -game for a higher window level over full-screen games.
 // Add -debug after the filename for timestamped logs.
 // Chrome > View > Developer > Allow JavaScript from Apple Events.
@@ -36,14 +36,30 @@ let reader = #"""
     const barTitle = text('ytmusic-player-bar .title');
     const byline = text('ytmusic-player-bar .byline').split(/[•·]/)[0].trim();
     const barArtist = text('ytmusic-player-bar .byline a') || byline;
-    const source = 'YouTube Music ' + (barTitle ? 'player bar' : media?.title ? 'media session' : 'player');
-    const title = (barTitle || media?.title || data.title || '').trim();
-    const artist = (barArtist || media?.artist || data.author || '').replace(/ - Topic$|VEVO$/i, '').trim();
-    if (!title || !artist) return 'YouTube Music: missing ' + (!title ? 'title' : 'artist');
+    // Keep each title and artist together. The bar can lag behind the player.
+    const pair = [
+      ['player bar', barTitle, barArtist],
+      ['media session', media?.title, media?.artist],
+      ['player', data.title, data.author]
+    ].find(([,t,a]) => t?.trim() && a?.trim());
+    if (!pair) return 'YouTube Music: waiting for complete song details';
+    const source = 'YouTube Music ' + pair[0];
+    const title = pair[1].trim();
+    const artist = pair[2].replace(/ - Topic$|VEVO$/i, '').trim();
+    const norm = s => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+    const playerTitle = (data.title || '').replace(/\s*[\[(](?:official\s+)?(?:audio|music video|video|lyrics?)[\])]$/i, '');
+    const titleMatches = playerTitle && (norm(data.title) === norm(title) || norm(playerTitle) === norm(title) ||
+      norm(playerTitle) === norm(artist + ' ' + title));
+    const authorMatches = data.author && norm(data.author.replace(/ - Topic$|VEVO$/i, '')) === norm(artist);
+    if (playerID && playerTitle && !titleMatches)
+      return 'Switching music: waiting for title for ' + playerID;
+    if (playerID && / - Topic$/i.test(data.author || '') && !authorMatches)
+      return 'Switching music: waiting for artist for ' + playerID;
+    const confirmed = !!(playerID && titleMatches && authorMatches);
     if (v.duration <= 0) return 'YouTube Music: waiting for duration';
     // The address bar can refer to a different album or playlist during playback.
     const id = playerID || 'music:' + artist + ':' + title;
-    return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration});
+    return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration, confirmed:confirmed || undefined});
   }
   const id = url.searchParams.get('v');
   if (!id) return 'Missing v parameter in watch URL';
@@ -103,6 +119,13 @@ struct Playback: Decodable {
     var key: [String] { [id, title, artist, String(duration.rounded())] }
     let time, duration: Double
     var source: String? = nil
+    var confirmed: Bool? = nil
+
+    func repeatsPreviousMetadata(_ previous: Playback?) -> Bool {
+        guard let old = previous, id != old.id, !id.hasPrefix("music:"), !old.id.hasPrefix("music:"),
+              source?.hasPrefix("YouTube Music") == true, confirmed != true else { return false }
+        return normalized(title) == normalized(old.title) && normalized(artist) == normalized(old.artist)
+    }
 }
 struct Match: Decodable {
     let duration: Double?
@@ -167,6 +190,12 @@ if CommandLine.arguments.contains("--test") {
     precondition(selectMatch([wrong], for: song) == nil)
     precondition(selectMatch([wrong, right], for: song)?.duration == 203)
     precondition(song.key != Playback(id: "A", title: "Next", artist: "Example", time: 0, duration: 200).key)
+    var stale = Playback(id: "B", title: song.title, artist: song.artist, time: 0, duration: 200)
+    stale.source = "YouTube Music player bar"
+    precondition(stale.repeatsPreviousMetadata(song))
+    precondition(!stale.repeatsPreviousMetadata(stale))
+    stale.confirmed = true
+    precondition(!stale.repeatsPreviousMetadata(song))
     var error: NSDictionary?
     guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
     print("Lyrics matching, timing and AppleScript syntax passed.")
@@ -237,7 +266,19 @@ var lookupID = UUID()
 var lines = [Line]()
 var request: URLSessionDataTask?
 var retry = Date.distantPast
+var lastLoaded: Playback?
+func clearTrack() {
+    pending = []
+    if !track.isEmpty {
+        lookupID = UUID()
+        request?.cancel()
+        lines = []
+        track = []
+    }
+    show("")
+}
 func load(_ song: Playback) {
+    lastLoaded = song
     lookupID = UUID()
     let token = lookupID
     request?.cancel()
@@ -288,22 +329,24 @@ func tick() {
     let raw = script.executeAndReturnError(&error).stringValue ?? ""
     guard error == nil, raw.hasPrefix("{") else {
         pending = []
+        if raw.hasPrefix("Switching music:") { clearTrack() }
         report(error?.description ?? (raw.isEmpty ? "Empty response from Chrome" : raw))
         show("")
         return
     }
     do {
         let song = try JSONDecoder().decode(Playback.self, from: Data(raw.utf8))
+        if song.repeatsPreviousMetadata(lastLoaded) {
+            clearTrack()
+            report("Switching music: previous metadata still present for \(song.id)")
+            return
+        }
         report("Playing \(song.id) via \(song.source ?? "unknown") • \(song.q)")
         // A playlist can update the URL, player and title on different ticks.
         if song.key != track && song.key != pending {
             logEvent("switch", "Clearing lyrics, waiting for stable metadata: \(song.id) • \(song.q)")
-            lookupID = UUID()
-            request?.cancel()
-            lines = []
-            track = []
+            clearTrack()
             pending = song.key
-            show("")
             return
         }
         pending = []
