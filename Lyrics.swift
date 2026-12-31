@@ -17,6 +17,7 @@ let reader = #"""
 (() => {
   const url = new URL(location.href);
   const music = url.hostname === 'music.youtube.com';
+  if (!music && (url.hostname !== 'www.youtube.com' || url.pathname !== '/watch')) return 'Tab navigated away';
   const v = music
     ? Array.from(document.querySelectorAll('#movie_player video, ytmusic-player video, video.html5-main-video, ytmusic-player audio'))
         .find(el => !el.paused && !el.ended) || document.querySelector('ytmusic-player video, #movie_player video, video.html5-main-video, ytmusic-player audio')
@@ -92,17 +93,20 @@ let reader = #"""
   return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration});
 })()
 """#
-let script = NSAppleScript(source: """
+let jsLiteral = reader.replacingOccurrences(of: "\\", with: "\\\\")
+    .replacingOccurrences(of: "\"", with: "\\\"")
+let supportedURL = #"u starts with "https://www.youtube.com/watch?" or u starts with "https://music.youtube.com/""#
+let discovery = NSAppleScript(source: """
 if application "Google Chrome" is running then
     set stateText to "No YouTube or YouTube Music tab"
-    set js to "\(reader.replacingOccurrences(of: "\\", with: "\\\\"))"
+    set js to "\(jsLiteral)"
     tell application "Google Chrome"
         repeat with w in windows
             repeat with t in tabs of w
                 set u to URL of t
-                if u starts with "https://www.youtube.com/watch?" or u starts with "https://music.youtube.com/" then
+                if \(supportedURL) then
                     set jsResult to execute t javascript js
-                    if jsResult starts with "{" then return jsResult
+                    if jsResult starts with "{" then return {jsResult, (id of w), (id of t)}
                     if stateText is "No YouTube or YouTube Music tab" then set stateText to jsResult
                 end if
             end repeat
@@ -112,6 +116,50 @@ if application "Google Chrome" is running then
 end if
 return "Chrome is closed"
 """)!
+
+// Compile once per acquisition. Chrome IDs survive changes in tab order.
+func tabReader(windowID: Int, tabID: Int) -> NSAppleScript {
+    NSAppleScript(source: """
+    if application "Google Chrome" is running then
+        set js to "\(jsLiteral)"
+        tell application "Google Chrome"
+            set t to tab id \(tabID) of window id \(windowID)
+            set u to URL of t
+            if \(supportedURL) then
+                set jsResult to execute t javascript js
+                return jsResult
+            end if
+        end tell
+    end if
+    return ""
+    """)!
+}
+
+var cachedTab: NSAppleScript?
+var idleTicks = 0
+func readChrome() -> String? {
+    var error: NSDictionary?
+    if let cached = cachedTab {
+        let raw = cached.executeAndReturnError(&error).stringValue ?? ""
+        if error == nil && raw.hasPrefix("{") { return raw }
+        cachedTab = nil
+        logEvent("cache", "Tab unavailable or idle. Searching again.")
+        error = nil
+    }
+    if idleTicks > 0 { idleTicks -= 1; return nil }
+    let result = discovery.executeAndReturnError(&error)
+    if error == nil, result.numberOfItems == 3, let json = result.atIndex(1)?.stringValue {
+        if let windowID = result.atIndex(2)?.int32Value, let tabID = result.atIndex(3)?.int32Value,
+           windowID > 0, tabID > 0 {
+            cachedTab = tabReader(windowID: Int(windowID), tabID: Int(tabID))
+            logEvent("cache", "Following window \(windowID), tab \(tabID)")
+        }
+        return json
+    }
+    // Leave the overlay timer alone, but skip two out of three idle scans.
+    idleTicks = 2
+    return error?.description ?? result.stringValue ?? "Empty response from Chrome"
+}
 
 struct Playback: Decodable {
     let id, title, artist: String
@@ -197,7 +245,9 @@ if CommandLine.arguments.contains("--test") {
     stale.confirmed = true
     precondition(!stale.repeatsPreviousMetadata(song))
     var error: NSDictionary?
-    guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
+    for script in [discovery, tabReader(windowID: 1, tabID: 2)] {
+        guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
+    }
     print("Lyrics matching, timing and AppleScript syntax passed.")
     exit(0)
 }
@@ -325,15 +375,17 @@ func report(_ state: String) {
     }
 }
 func tick() {
-    var error: NSDictionary?
-    let raw = script.executeAndReturnError(&error).stringValue ?? ""
-    guard error == nil, raw.hasPrefix("{") else {
-        pending = []
-        if raw.hasPrefix("Switching music:") { clearTrack() }
-        report(error?.description ?? (raw.isEmpty ? "Empty response from Chrome" : raw))
-        show("")
+    guard let raw = readChrome() else { return }
+    if raw.hasPrefix("{") {
+        updatePlayback(raw)
         return
     }
+    pending = []
+    if raw.hasPrefix("Switching music:") { clearTrack() }
+    report(raw.isEmpty ? "Empty response from Chrome" : raw)
+    show("")
+}
+func updatePlayback(_ raw: String) {
     do {
         let song = try JSONDecoder().decode(Playback.self, from: Data(raw.utf8))
         if song.repeatsPreviousMetadata(lastLoaded) {
@@ -362,11 +414,13 @@ func tick() {
         }
         show(current(lines, time))
     } catch {
+        cachedTab = nil
+        pending = []
         report("Cannot decode playback data: \(error)")
         show("")
     }
 }
-logEvent("start", "Top center • offset \(offset)s • polling every 0.4s • Ctrl-C to quit")
+logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Ctrl-C to quit")
 Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { _ in
     DispatchQueue.main.async { tick() }
 }
