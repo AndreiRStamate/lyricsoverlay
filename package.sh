@@ -27,7 +27,7 @@ ditto -x -k "$work/$archive" "$work/check"
 extracted="$work/check/Lyrics.app"
 codesign --verify --strict --all-architectures --verbose "$extracted"
 xcrun lipo -archs "$extracted/Contents/MacOS/Lyrics"
-xcrun lipo -verify_arch arm64 x86_64 "$extracted/Contents/MacOS/Lyrics"
+xcrun lipo "$extracted/Contents/MacOS/Lyrics" -verify_arch arm64 x86_64
 "$extracted/Contents/MacOS/Lyrics" --test
 mv "$work/$archive" "dist/$archive"
 cd dist
