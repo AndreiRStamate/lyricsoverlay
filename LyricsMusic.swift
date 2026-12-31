@@ -1,0 +1,330 @@
+// Run with swift LyricsMusic.swift. Stop with Ctrl-C in Terminal.
+// Add -game for a higher window level over full-screen games.
+// Add -debug after the filename for timestamped logs.
+// Chrome > View > Developer > Allow JavaScript from Apple Events.
+// Sends the playing YouTube or YouTube Music title and artist to LRCLIB.
+import AppKit
+
+let offset = 0.5 // Seconds ahead of the vocals. Set to 0 for original timing.
+let debugEnabled = CommandLine.arguments.dropFirst().contains("-debug")
+let clock = DateFormatter()
+clock.dateFormat = "HH:mm:ss.SSS"
+func logEvent(_ source: String, _ detail: String) {
+    guard debugEnabled else { return }
+    print("[\(clock.string(from: Date()))] [\(source)] \(detail)")
+}
+let reader = #"""
+(() => {
+  const url = new URL(location.href);
+  const music = url.hostname === 'music.youtube.com';
+  const v = music
+    ? Array.from(document.querySelectorAll('#movie_player video, ytmusic-player video, video.html5-main-video, ytmusic-player audio'))
+        .find(el => !el.paused && !el.ended) || document.querySelector('ytmusic-player video, #movie_player video, video.html5-main-video, ytmusic-player audio')
+    : document.querySelector('#movie_player video');
+  if (!v) return 'Waiting for video player';
+  if (document.querySelector('#movie_player.ad-showing')) return 'Ad playing';
+  if (v.ended) return 'Ended';
+  if (v.paused) return 'Paused';
+  if (!Number.isFinite(v.duration)) return 'Live stream or duration unavailable';
+  const player = document.getElementById('movie_player');
+  let data = {};
+  try { data = player.getVideoData?.() || {}; } catch {}
+  const text = selector => document.querySelector(selector)?.textContent?.trim() || '';
+  const media = navigator.mediaSession?.metadata;
+  const playerID = data.video_id || data.videoId;
+  if (music) {
+    const barTitle = text('ytmusic-player-bar .title');
+    const byline = text('ytmusic-player-bar .byline').split(/[•·]/)[0].trim();
+    const barArtist = text('ytmusic-player-bar .byline a') || byline;
+    const source = 'YouTube Music ' + (barTitle ? 'player bar' : media?.title ? 'media session' : 'player');
+    const title = (barTitle || media?.title || data.title || '').trim();
+    const artist = (barArtist || media?.artist || data.author || '').replace(/ - Topic$|VEVO$/i, '').trim();
+    if (!title || !artist) return 'YouTube Music: missing ' + (!title ? 'title' : 'artist');
+    if (v.duration <= 0) return 'YouTube Music: waiting for duration';
+    // The address bar can refer to a different album or playlist during playback.
+    const id = playerID || 'music:' + artist + ':' + title;
+    return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration});
+  }
+  const id = url.searchParams.get('v');
+  if (!id) return 'Missing v parameter in watch URL';
+  if (playerID && playerID !== id) return 'Switching videos: player ' + playerID + ', URL ' + id;
+  const watch = v.closest('ytd-watch-flexy') || document.querySelector('ytd-watch-flexy:not([hidden])');
+  const pageID = watch?.getAttribute('video-id');
+  if (!playerID && pageID && pageID !== id) return 'Switching videos: page ' + pageID + ', URL ' + id;
+  const heading = text('ytd-watch-metadata h1 yt-formatted-string, #above-the-fold h1');
+  const tab = document.title.replace(/^\(\d+\)\s*/, '').replace(/ - YouTube( Music)?$/, '').trim();
+  const candidates = [
+    ['player', playerID && data.title],
+    ['page', heading],
+    ['player title', data.title],
+    ['tab', tab],
+    ['media session', media?.title]
+  ];
+  const [source, rawTitle] = candidates.find(([,value]) =>
+    value && value.trim() && !/^YouTube( Music)?$/i.test(value.trim())) || [];
+  if (!rawTitle) return 'Missing title in player, page, tab and media session for ' + id;
+  const author = (data.author || text('ytd-watch-metadata #owner #channel-name a, #upload-info #channel-name a') || media?.artist || '').trim();
+  const clean = s => s.replace(/[\[(]\s*(?:official\s+)?(?:music video|video|audio|lyrics?|lyric video|visuali[sz]er|4k|hd)(?:\s+(?:4k|hd))?\s*[\])]/gi, '')
+    .replace(/\s+\|\s+(?:official\s+)?(?:music video|audio|lyrics?)$/i, '').trim();
+  const channel = author.replace(/ - Topic$|VEVO$/i, '').trim();
+  const parts = clean(rawTitle).split(/\s+[–—-]\s+/);
+  const split = parts.length > 1 && !/ - Topic$/i.test(author);
+  const artist = split ? parts.shift().trim() : channel;
+  const title = parts.join(' - ').trim();
+  if (!title || !artist) return 'Missing title or artist for ' + id + ' via ' + source + ': ' + rawTitle;
+  if (v.duration <= 0) return 'Waiting for duration of ' + id;
+  return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration});
+})()
+"""#
+let script = NSAppleScript(source: """
+if application "Google Chrome" is running then
+    set stateText to "No YouTube or YouTube Music tab"
+    set js to "\(reader.replacingOccurrences(of: "\\", with: "\\\\"))"
+    tell application "Google Chrome"
+        repeat with w in windows
+            repeat with t in tabs of w
+                set u to URL of t
+                if u starts with "https://www.youtube.com/watch?" or u starts with "https://music.youtube.com/" then
+                    set jsResult to execute t javascript js
+                    if jsResult starts with "{" then return jsResult
+                    if stateText is "No YouTube or YouTube Music tab" then set stateText to jsResult
+                end if
+            end repeat
+        end repeat
+    end tell
+    return stateText
+end if
+return "Chrome is closed"
+""")!
+
+struct Playback: Decodable {
+    let id, title, artist: String
+    var q: String { artist + " " + title }
+    var key: [String] { [id, title, artist, String(duration.rounded())] }
+    let time, duration: Double
+    var source: String? = nil
+}
+struct Match: Decodable {
+    let duration: Double?
+    let syncedLyrics, trackName, artistName: String?
+}
+func normalized(_ name: String) -> String {
+    name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        .filter { !$0.isEmpty }.joined(separator: " ")
+}
+func selectMatch(_ hits: [Match], for song: Playback) -> Match? {
+    let title = normalized(song.title), artist = normalized(song.artist)
+    guard !title.isEmpty, !artist.isEmpty else { return nil }
+    var best: Match?
+    var smallestGap = 8.0
+    for hit in hits {
+        guard let name = hit.trackName, let by = hit.artistName, let duration = hit.duration,
+              hit.syncedLyrics?.isEmpty == false else { continue }
+        guard normalized(name) == title, normalized(by) == artist else {
+            logEvent("match", "Skipped different title or artist: \(by) — \(name)")
+            continue
+        }
+        let gap = abs(duration - song.duration)
+        if gap < smallestGap {
+            smallestGap = gap
+            best = hit
+        }
+    }
+    return best
+}
+typealias Line = (time: Double, text: String)
+func parse(_ lrc: String) -> [Line] {
+    var result = [Line]()
+    var shift = 0.0
+    for raw in lrc.split(whereSeparator: { $0.isNewline }) {
+        var rest = raw[...]
+        var times = [Double]()
+        while rest.first == "[", let end = rest.firstIndex(of: "]") {
+            let parts = rest[rest.index(after: rest.startIndex)..<end].split(separator: ":")
+            guard parts.count == 2, let value = Double(parts[1]), value.isFinite else { break }
+            if parts[0] == "offset" { shift = value / 1000 }
+            else if let minute = Int(parts[0]) { times.append(Double(minute) * 60 + value) }
+            else { break }
+            rest = rest[rest.index(after: end)...]
+        }
+        let text = String(rest).trimmingCharacters(in: .whitespaces)
+        for time in times { result.append((time, text)) }
+    }
+    return result.map { (time: $0.time - shift, text: $0.text) }.sorted { $0.time < $1.time }
+}
+func current(_ lines: [Line], _ time: Double) -> String {
+    lines.last(where: { $0.time <= time })?.text ?? ""
+}
+if CommandLine.arguments.contains("--test") {
+    let sample = parse("[offset:100]\n[00:04][00:01.20]First\n[00:02.30]Second\n[00:03.00]")
+    precondition(sample.count == 4 && current(sample, 1) == "")
+    precondition(current(sample, 2.25) == "Second" && current(sample, 3.2) == "")
+    precondition(current(sample, 4) == "First" && current(sample, 1.15) == "First")
+    let song = Playback(id: "A", title: "Test Song", artist: "Example", time: 0, duration: 200)
+    let wrong = Match(duration: 200, syncedLyrics: sample[0].text, trackName: "Test Song", artistName: "Other")
+    let right = Match(duration: 203, syncedLyrics: sample[0].text, trackName: "TEST SONG!", artistName: "Example")
+    precondition(selectMatch([wrong], for: song) == nil)
+    precondition(selectMatch([wrong, right], for: song)?.duration == 203)
+    precondition(song.key != Playback(id: "A", title: "Next", artist: "Example", time: 0, duration: 200).key)
+    var error: NSDictionary?
+    guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
+    print("Lyrics matching, timing and AppleScript syntax passed.")
+    exit(0)
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered, defer: false)
+panel.isOpaque = false
+panel.backgroundColor = .clear
+panel.hasShadow = false
+panel.ignoresMouseEvents = true
+panel.hidesOnDeactivate = false
+let gameMode = CommandLine.arguments.dropFirst().contains("-game")
+panel.level = gameMode ? .screenSaver : .floating
+panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+if #available(macOS 13.0, *) {
+    panel.collectionBehavior.insert(.canJoinAllApplications)
+}
+panel.animationBehavior = .none
+logEvent("overlay", "Game mode \(gameMode), window level \(panel.level.rawValue)")
+let label = NSTextField(wrappingLabelWithString: "")
+label.font = .systemFont(ofSize: 28, weight: .semibold)
+label.textColor = .white
+label.alignment = .center
+label.maximumNumberOfLines = 3
+label.isSelectable = false
+let shadow = NSShadow()
+shadow.shadowColor = NSColor.black
+shadow.shadowBlurRadius = 4
+shadow.shadowOffset = NSSize(width: 0, height: -1)
+label.shadow = shadow
+panel.contentView?.addSubview(label)
+
+var lastArea = NSRect.zero
+var refreshPanel = false
+let spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+) { _ in
+    DispatchQueue.main.async { refreshPanel = true }
+}
+func show(_ text: String) {
+    let area = NSScreen.main?.visibleFrame ?? .zero
+    let needsRaise = gameMode && !text.isEmpty && (!panel.isVisible || !panel.isOnActiveSpace)
+    guard text != label.stringValue || area != lastArea || refreshPanel || needsRaise else { return }
+    lastArea = area
+    refreshPanel = false
+    label.stringValue = text
+    guard !text.isEmpty, !area.isEmpty else {
+        panel.orderOut(nil)
+        logEvent("overlay", "Hidden")
+        return
+    }
+    let width = min(area.width * 0.9, 1100)
+    let height = ceil(label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 150)).height)
+    label.frame = NSRect(x: 8, y: 8, width: width, height: height)
+    panel.setFrame(NSRect(x: area.midX - width/2 - 8, y: area.maxY - height - 16 - 12,
+                          width: width + 16, height: height + 16), display: true)
+    panel.orderFrontRegardless()
+    logEvent("overlay", "Updated at top center, \(text.count) characters")
+}
+
+var track = [String]()
+var pending = [String]()
+var lookupID = UUID()
+var lines = [Line]()
+var request: URLSessionDataTask?
+var retry = Date.distantPast
+func load(_ song: Playback) {
+    lookupID = UUID()
+    let token = lookupID
+    request?.cancel()
+    track = song.key
+    lines = []
+    retry = .distantFuture
+    var url = URLComponents(string: "https://lrclib.net/api/search")!
+    url.queryItems = [URLQueryItem(name: "q", value: song.q)]
+    url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    var query = URLRequest(url: url.url!, timeoutInterval: 12)
+    query.setValue("TinyLyrics/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+    logEvent("LRCLIB", "Searching for \(song.q) (\(song.duration)s)")
+    request = URLSession.shared.dataTask(with: query) { data, response, error in
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let hits = data.flatMap { try? JSONDecoder().decode([Match].self, from: $0) }
+        DispatchQueue.main.async {
+            guard token == lookupID, song.key == track, (error as? URLError)?.code != .cancelled else { return }
+            guard (200..<300).contains(status), let hits = hits else {
+                let reason = error?.localizedDescription ?? ((200..<300).contains(status) ? "Invalid JSON" : "Request failed")
+                logEvent("LRCLIB", "HTTP \(status) • \(reason). Retrying in 30s.")
+                retry = Date().addingTimeInterval(30)
+                return
+            }
+            logEvent("LRCLIB", "HTTP \(status) • \(hits.count) results")
+            guard let best = selectMatch(hits, for: song) else {
+                logEvent("match", "No synced title and artist match within 8s. Overlay hidden.")
+                return
+            }
+            logEvent("match", "Accepted \(song.q) for video \(song.id)")
+            lines = parse(best.syncedLyrics ?? "")
+            logEvent("lyrics", lines.isEmpty ? "No usable timestamps" : "Loaded \(lines.count) lines, first at \(lines[0].time)s")
+        }
+    }
+    request?.resume()
+}
+
+var lastState = ""
+var nextReport = Date.distantPast
+func report(_ state: String) {
+    if state != lastState {
+        logEvent("Chrome", state)
+        lastState = state
+        nextReport = .distantPast
+    }
+}
+func tick() {
+    var error: NSDictionary?
+    let raw = script.executeAndReturnError(&error).stringValue ?? ""
+    guard error == nil, raw.hasPrefix("{") else {
+        pending = []
+        report(error?.description ?? (raw.isEmpty ? "Empty response from Chrome" : raw))
+        show("")
+        return
+    }
+    do {
+        let song = try JSONDecoder().decode(Playback.self, from: Data(raw.utf8))
+        report("Playing \(song.id) via \(song.source ?? "unknown") • \(song.q)")
+        // A playlist can update the URL, player and title on different ticks.
+        if song.key != track && song.key != pending {
+            logEvent("switch", "Clearing lyrics, waiting for stable metadata: \(song.id) • \(song.q)")
+            lookupID = UUID()
+            request?.cancel()
+            lines = []
+            track = []
+            pending = song.key
+            show("")
+            return
+        }
+        pending = []
+        if song.key != track || Date() >= retry { load(song) }
+        let time = song.time + offset
+        if debugEnabled && Date() >= nextReport {
+            let index = lines.lastIndex(where: { $0.time <= time }).map { $0 + 1 } ?? 0
+            logEvent("sync", String(format: "%.1fs / %.1fs • line %d of %d", song.time, song.duration, index, lines.count))
+            if !label.stringValue.isEmpty {
+                logEvent("overlay", "Display \(panel.screen?.localizedName ?? "?"), active Space \(panel.isOnActiveSpace), visible to macOS \(panel.occlusionState.contains(.visible))")
+            }
+            nextReport = Date().addingTimeInterval(5)
+        }
+        show(current(lines, time))
+    } catch {
+        report("Cannot decode playback data: \(error)")
+        show("")
+    }
+}
+logEvent("start", "Top center • offset \(offset)s • polling every 0.4s • Ctrl-C to quit")
+Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { _ in
+    DispatchQueue.main.async { tick() }
+}
+app.run()
