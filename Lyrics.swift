@@ -27,6 +27,9 @@ let reader = #"""
   if (v.ended) return 'Ended';
   if (v.paused) return 'Paused';
   if (!Number.isFinite(v.duration)) return 'Live stream or duration unavailable';
+  if (v.seeking) return 'Seeking';
+  const timing = {time:v.currentTime, duration:v.duration, rate:v.playbackRate ?? 1,
+                  buffering:v.readyState < 3, sampledAt:Date.now() / 1000};
   const player = document.getElementById('movie_player');
   let data = {};
   try { data = player.getVideoData?.() || {}; } catch {}
@@ -60,7 +63,7 @@ let reader = #"""
     if (v.duration <= 0) return 'YouTube Music: waiting for duration';
     // The address bar can refer to a different album or playlist during playback.
     const id = playerID || 'music:' + artist + ':' + title;
-    return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration, confirmed:confirmed || undefined});
+    return JSON.stringify({id, title, artist, source, ...timing, confirmed:confirmed || undefined});
   }
   const id = url.searchParams.get('v');
   if (!id) return 'Missing v parameter in watch URL';
@@ -90,7 +93,7 @@ let reader = #"""
   const title = parts.join(' - ').trim();
   if (!title || !artist) return 'Missing title or artist for ' + id + ' via ' + source + ': ' + rawTitle;
   if (v.duration <= 0) return 'Waiting for duration of ' + id;
-  return JSON.stringify({id, title, artist, source, time:v.currentTime, duration:v.duration});
+  return JSON.stringify({id, title, artist, source, ...timing});
 })()
 """#
 let jsLiteral = reader.replacingOccurrences(of: "\\", with: "\\\\")
@@ -141,7 +144,7 @@ func readChrome() -> String? {
     var error: NSDictionary?
     if let cached = cachedTab {
         let raw = cached.executeAndReturnError(&error).stringValue ?? ""
-        if error == nil && raw.hasPrefix("{") { return raw }
+        if error == nil && (raw.hasPrefix("{") || raw == "Seeking") { return raw }
         cachedTab = nil
         logEvent("cache", "Tab unavailable or idle. Searching again.")
         error = nil
@@ -166,6 +169,9 @@ struct Playback: Decodable {
     var q: String { artist + " " + title }
     var key: [String] { [id, title, artist, String(duration.rounded())] }
     let time, duration: Double
+    var rate: Double? = nil
+    var buffering: Bool? = nil
+    var sampledAt: Double? = nil
     var source: String? = nil
     var confirmed: Bool? = nil
 
@@ -224,10 +230,35 @@ func parse(_ lrc: String) -> [Line] {
     }
     return result.map { (time: $0.time - shift, text: $0.text) }.sorted { $0.time < $1.time }
 }
-func current(_ lines: [Line], _ time: Double) -> String {
-    lines.last(where: { $0.time <= time })?.text ?? ""
+func lyricFrame(_ lines: [Line], _ time: Double) -> (text: String, next: Double?) {
+    let next = lines.firstIndex { $0.time > time } ?? lines.count
+    return (next == 0 ? "" : lines[next - 1].text, next < lines.count ? lines[next].time : nil)
+}
+// Translate each Chrome sample to monotonic time. The lead is in real seconds.
+struct LyricClock {
+    let position, rate, anchor: Double
+    let moving: Bool
+    init(_ song: Playback, uptime: Double = ProcessInfo.processInfo.systemUptime,
+         wallTime: Double = Date().timeIntervalSince1970) {
+        position = song.time
+        let speed = max(0, song.rate ?? 1)
+        rate = speed
+        moving = song.buffering != true && speed > 0
+        anchor = uptime - min(0.4, max(0, wallTime - (song.sampledAt ?? wallTime)))
+    }
+    func lyricTime(at now: Double, lead: Double = offset) -> Double {
+        position + rate * (lead + (moving ? max(0, now - anchor) : 0))
+    }
+    func delay(to timestamp: Double, at now: Double, lead: Double = offset) -> Double? {
+        guard moving else { return nil }
+        let wait = (timestamp - lyricTime(at: now, lead: lead)) / rate
+        // A fresh browser sample will rearm longer waits. Never run far ahead of Chrome.
+        guard wait > 0, now + wait <= anchor + 0.8 else { return nil }
+        return wait
+    }
 }
 if CommandLine.arguments.contains("--test") {
+    func current(_ lines: [Line], _ time: Double) -> String { lyricFrame(lines, time).text }
     let sample = parse("[offset:100]\n[00:04][00:01.20]First\n[00:02.30]Second\n[00:03.00]")
     precondition(sample.count == 4 && current(sample, 1) == "")
     precondition(current(sample, 2.25) == "Second" && current(sample, 3.2) == "")
@@ -244,6 +275,18 @@ if CommandLine.arguments.contains("--test") {
     precondition(!stale.repeatsPreviousMetadata(stale))
     stale.confirmed = true
     precondition(!stale.repeatsPreviousMetadata(song))
+    var fast = Playback(id: "A", title: "Test", artist: "Example", time: 10, duration: 200)
+    fast.rate = 2
+    fast.sampledAt = 50
+    let timing = LyricClock(fast, uptime: 5, wallTime: 50.125)
+    precondition(timing.lyricTime(at: 5, lead: 0.5) == 11.25)
+    precondition(timing.delay(to: 11.75, at: 5, lead: 0.5) == 0.25)
+    precondition(timing.delay(to: 15, at: 5, lead: 0.5) == nil)
+    fast.buffering = true
+    let held = LyricClock(fast, uptime: 5, wallTime: 50)
+    precondition(held.lyricTime(at: 6, lead: 0.5) == 11)
+    precondition(held.delay(to: 11.5, at: 5, lead: 0.5) == nil)
+    precondition(LyricClock(song, uptime: 8).lyricTime(at: 8, lead: 0.5) == 0.5)
     var error: NSDictionary?
     for script in [discovery, tabReader(windowID: 1, tabID: 2)] {
         guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
@@ -316,6 +359,28 @@ var lookupID = UUID()
 var lines = [Line]()
 var request: URLSessionDataTask?
 var retry = Date.distantPast
+var lyricClock: LyricClock?
+var lineTimer: Timer?
+func stopClock() {
+    lineTimer?.invalidate()
+    lineTimer = nil
+    lyricClock = nil
+    show("")
+}
+func renderLyrics() {
+    lineTimer?.invalidate()
+    lineTimer = nil
+    guard let timing = lyricClock else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    let time = timing.lyricTime(at: now)
+    let frame = lyricFrame(lines, time)
+    show(frame.text)
+    guard let next = frame.next, let delay = timing.delay(to: next, at: now) else { return }
+    let remaining = now + delay - ProcessInfo.processInfo.systemUptime
+    lineTimer = Timer.scheduledTimer(withTimeInterval: max(0.001, remaining), repeats: false) { _ in
+        DispatchQueue.main.async { renderLyrics() }
+    }
+}
 var lastLoaded: Playback?
 func clearTrack() {
     pending = []
@@ -325,7 +390,7 @@ func clearTrack() {
         lines = []
         track = []
     }
-    show("")
+    stopClock()
 }
 func load(_ song: Playback) {
     lastLoaded = song
@@ -359,6 +424,7 @@ func load(_ song: Playback) {
             }
             logEvent("match", "Accepted \(song.q) for video \(song.id)")
             lines = parse(best.syncedLyrics ?? "")
+            renderLyrics()
             logEvent("lyrics", lines.isEmpty ? "No usable timestamps" : "Loaded \(lines.count) lines, first at \(lines[0].time)s")
         }
     }
@@ -383,7 +449,7 @@ func tick() {
     pending = []
     if raw.hasPrefix("Switching music:") { clearTrack() }
     report(raw.isEmpty ? "Empty response from Chrome" : raw)
-    show("")
+    stopClock()
 }
 func updatePlayback(_ raw: String) {
     do {
@@ -403,21 +469,23 @@ func updatePlayback(_ raw: String) {
         }
         pending = []
         if song.key != track || Date() >= retry { load(song) }
-        let time = song.time + offset
+        let timing = LyricClock(song)
+        lyricClock = timing
+        renderLyrics()
         if debugEnabled && Date() >= nextReport {
+            let time = timing.lyricTime(at: ProcessInfo.processInfo.systemUptime)
             let index = lines.lastIndex(where: { $0.time <= time }).map { $0 + 1 } ?? 0
-            logEvent("sync", String(format: "%.1fs / %.1fs • line %d of %d", song.time, song.duration, index, lines.count))
+            logEvent("sync", String(format: "%.1fs / %.1fs • %.2fx • line %d of %d", song.time, song.duration, timing.moving ? timing.rate : 0, index, lines.count))
             if !label.stringValue.isEmpty {
                 logEvent("overlay", "Display \(panel.screen?.localizedName ?? "?"), active Space \(panel.isOnActiveSpace), visible to macOS \(panel.occlusionState.contains(.visible))")
             }
             nextReport = Date().addingTimeInterval(5)
         }
-        show(current(lines, time))
     } catch {
         cachedTab = nil
         pending = []
         report("Cannot decode playback data: \(error)")
-        show("")
+        stopClock()
     }
 }
 logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Ctrl-C to quit")
