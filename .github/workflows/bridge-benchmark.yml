@@ -1,0 +1,29 @@
+name: Compare Chrome bridges
+on:
+  push:
+    branches: [experiment/native-apple-events]
+    paths:
+      - Lyrics.swift
+      - benchmark.sh
+      - .github/workflows/bridge-benchmark.yml
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - name: Fetch this commit
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            --output "$RUNNER_TEMP/source.tar.gz"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" --strip-components=1
+      - name: Compare bridge setup in fresh processes
+        run: |
+          set -eo pipefail
+          bash benchmark.sh --setup | tee "$RUNNER_TEMP/measurements.txt"
+          cat "$RUNNER_TEMP/measurements.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build universal native experiment and run self-tests
+        run: bash package.sh

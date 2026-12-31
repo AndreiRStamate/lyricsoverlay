@@ -5,19 +5,19 @@ if [[ "$(uname -s)" != Darwin ]]; then
     echo "Build this app on your Mac." >&2
     exit 1
 fi
-dest="$HOME/Applications/Lyrics.app"
+dest="$HOME/Applications/Lyrics Native.app"
 previous=""
 if [[ -e "$dest" || -L "$dest" ]]; then
     if [[ "${1:-}" != --update || -L "$dest" || ! -f "$dest/Contents/Info.plist" ]] ||
-       [[ "$(plutil -extract CFBundleIdentifier raw -o - "$dest/Contents/Info.plist")" != local.lyrics.chromeoverlay ]]; then
-        echo "Existing app left untouched. For Lyrics updates, quit Lyrics and run install.sh --update." >&2
+       [[ "$(plutil -extract CFBundleIdentifier raw -o - "$dest/Contents/Info.plist")" != local.lyrics.chromeoverlay.native ]]; then
+        echo "Existing app left untouched. For Lyrics Native updates, quit Lyrics and run install.sh --update." >&2
         exit 1
     fi
     if pgrep -x Lyrics >/dev/null; then
         echo "Quit Lyrics from the music note menu before updating." >&2
         exit 1
     fi
-    previous="$HOME/Applications/Lyrics-$(date +%Y%m%d-%H%M%S).app.backup"
+    previous="$HOME/Applications/Lyrics Native-$(date +%Y%m%d-%H%M%S).app.backup"
 fi
 mkdir -p "$HOME/Applications"
 work="$(mktemp -d "$HOME/Applications/.lyrics-build.XXXXXXXX")"

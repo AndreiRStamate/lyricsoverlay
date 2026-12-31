@@ -97,6 +97,7 @@ let reader = #"""
   return JSON.stringify({id, title, artist, source, ...timing});
 })()
 """#
+#if APPLESCRIPT_BASELINE
 let jsLiteral = reader.replacingOccurrences(of: "\\", with: "\\\\")
     .replacingOccurrences(of: "\"", with: "\\\"")
 let supportedURL = #"u starts with "https://www.youtube.com/watch?" or u starts with "https://music.youtube.com/""#
@@ -164,6 +165,140 @@ func readChrome() -> String? {
     idleTicks = 2
     return error?.description ?? result.stringValue ?? "Empty response from Chrome"
 }
+
+func testBridge() {
+    var error: NSDictionary?
+    for script in [discovery, tabReader(windowID: 1, tabID: 2)] {
+        guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
+    }
+}
+#else
+// Codes from Chrome's scripting.sdef. Target a running process, never launch Chrome.
+typealias AE = NSAppleEventDescriptor
+func code(_ value: String) -> UInt32 {
+    precondition(value.utf8.count == 4)
+    return value.utf8.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+}
+struct ChromeEvents {
+    let pid: pid_t
+    let send: (AE) throws -> AE
+    init(pid: pid_t, send: @escaping (AE) throws -> AE = ChromeEvents.deliver) {
+        self.pid = pid
+        self.send = send
+    }
+    static func deliver(_ event: AE) throws -> AE {
+        let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 2)
+        let number = reply.paramDescriptor(forKeyword: code("errn"))?.int32Value ?? 0
+        guard number == 0, let result = reply.paramDescriptor(forKeyword: code("----")) else {
+            let message = reply.paramDescriptor(forKeyword: code("errs"))?.stringValue ?? "Missing Chrome response"
+            throw NSError(domain: "Chrome", code: Int(number), userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        return result
+    }
+    func spec(_ want: String, _ form: String, _ data: AE, in parent: AE) -> AE {
+        let r = AE.record()
+        r.setDescriptor(AE(typeCode: code(want)), forKeyword: code("want"))
+        r.setDescriptor(AE(enumCode: code(form)), forKeyword: code("form"))
+        r.setDescriptor(data, forKeyword: code("seld"))
+        r.setDescriptor(parent, forKeyword: code("from"))
+        return r.coerce(toDescriptorType: code("obj "))!
+    }
+    func event(_ suite: String, _ command: String, _ object: AE) -> AE {
+        let e = AE(eventClass: code(suite), eventID: code(command),
+                   targetDescriptor: AE(processIdentifier: pid), returnID: -1, transactionID: 0)
+        e.setParam(object, forKeyword: code("----"))
+        return e
+    }
+    func objects(_ kind: String, in parent: AE) throws -> [AE] {
+        var all = code("all ")
+        let ordinal = AE(descriptorType: code("abso"), bytes: &all, length: 4)!
+        let query = spec(kind, "indx", ordinal, in: parent)
+        let reply = try send(event("core", "getd", query))
+        if reply.descriptorType == code("obj ") { return [reply] }
+        return (0..<reply.numberOfItems).compactMap { reply.atIndex($0 + 1) }
+            .filter { $0.descriptorType == code("obj ") }
+    }
+    func evaluate(_ tab: AE) throws -> String? {
+        let urlProperty = spec("prop", "prop", AE(typeCode: code("URL ")), in: tab)
+        guard let url = try send(event("core", "getd", urlProperty)).stringValue,
+              url.hasPrefix("https://www.youtube.com/watch?") || url.hasPrefix("https://music.youtube.com/") else { return nil }
+        let js = event("CrSu", "ExJa", tab)
+        js.setParam(AE(string: reader), forKeyword: code("JvSc"))
+        return try send(js).stringValue
+    }
+    func discover() throws -> (String, AE?) {
+        var state: String?
+        for window in try objects("cwin", in: AE.null()) {
+            for tab in try objects("CrTb", in: window) {
+                guard let raw = try evaluate(tab) else { continue }
+                if raw.hasPrefix("{") { return (raw, tab) }
+                if state == nil { state = raw }
+            }
+        }
+        return (state ?? "No YouTube or YouTube Music tab", nil)
+    }
+}
+var cachedTab: (pid: pid_t, tab: AE)?
+var idleTicks = 0
+func readChrome() -> String? {
+    if idleTicks > 0 { idleTicks -= 1; return nil }
+    guard let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+        .first(where: { !$0.isTerminated }) else {
+        cachedTab = nil
+        idleTicks = 2
+        return "Chrome is closed"
+    }
+    let bridge = ChromeEvents(pid: chrome.processIdentifier)
+    do {
+        if let cached = cachedTab, cached.pid == bridge.pid {
+            do {
+                if let raw = try bridge.evaluate(cached.tab), raw.hasPrefix("{") || raw == "Seeking" { return raw }
+            } catch let error as NSError where error.code == -1728 || error.code == -1719 {
+                // A tab or window disappeared between polls.
+            }
+        }
+        cachedTab = nil
+        let (raw, tab) = try bridge.discover()
+        if let tab = tab {
+            cachedTab = (bridge.pid, tab)
+            logEvent("cache", "Following Chrome tab")
+        } else { idleTicks = 2 }
+        return raw
+    } catch {
+        cachedTab = nil
+        idleTicks = 2
+        return "Chrome automation (\((error as NSError).code)) • \(error.localizedDescription)"
+    }
+}
+
+// Exercise the same descriptor construction with in-memory replies, without Chrome access.
+func testBridge() {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let stub = ChromeEvents(pid: pid)
+    let window = stub.spec("cwin", "ID  ", AE(string: "12"), in: AE.null())
+    let tab = stub.spec("CrTb", "ID  ", AE(string: "34"), in: window)
+    let list = AE.list()
+    list.insert(window, at: 1)
+    let tabs = AE.list()
+    tabs.insert(tab, at: 1)
+    var replies = [list, tabs, AE(string: "https://music.youtube.com/"), AE(string: "{}"),
+                   AE(string: "https://example.org/")]
+    var commands = [UInt32]()
+    let mock = ChromeEvents(pid: pid) { request in
+        commands.append(request.eventID)
+        if request.eventID == code("ExJa") {
+            precondition(request.eventClass == code("CrSu"))
+            precondition(request.paramDescriptor(forKeyword: code("JvSc"))?.stringValue == reader)
+        }
+        return replies.removeFirst()
+    }
+    let (value, cached) = try! mock.discover()
+    precondition(value == "{}" && cached != nil)
+    let skipped = try! mock.evaluate(cached!)
+    precondition(skipped == nil && replies.isEmpty)
+    precondition(commands == ["getd", "getd", "getd", "ExJa", "getd"].map(code))
+}
+#endif
 
 struct Playback: Decodable {
     let id, title, artist: String
@@ -326,11 +461,8 @@ if CommandLine.arguments.contains("--test") {
     precondition(held.lyricTime(at: 6, lead: 0.5) == 11)
     precondition(held.delay(to: 11.5, at: 5, lead: 0.5) == nil)
     precondition(LyricClock(song, uptime: 8).lyricTime(at: 8, lead: 0.5) == 0.5)
-    var error: NSDictionary?
-    for script in [discovery, tabReader(windowID: 1, tabID: 2)] {
-        guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
-    }
-    print("Menu timer, lyrics matching, timing and AppleScript syntax passed.")
+    testBridge()
+    print("Menu timer, lyrics matching, timing and Chrome bridge checks passed.")
     exit(0)
 }
 
@@ -745,5 +877,60 @@ func updatePlayback(_ raw: String) {
     }
 }
 logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Quit from the menu bar")
+#if MEASURE_BRIDGE
+// Report the same physical-footprint counter for each fresh process.
+func footprintMiB() -> Double {
+    var info = task_vm_info_data_t()
+    let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+    var count = mach_msg_type_number_t(capacity)
+    let status = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    precondition(status == KERN_SUCCESS)
+    return Double(info.phys_footprint) / 1048576
+}
+func benchmark() {
+    let live = CommandLine.arguments.contains("--live")
+    let loop = RunLoop.main
+    show("Playback check")
+    loop.run(until: Date(timeIntervalSinceNow: 0.5))
+    let start = footprintMiB()
+    var successes = 0
+    var lastFailure = "Waiting for playback"
+    if live {
+        let deadline = Date(timeIntervalSinceNow: 60)
+        while Date() < deadline {
+            if let raw = readChrome() {
+                if raw.hasPrefix("{") { break }
+                lastFailure = raw
+            }
+            loop.run(until: Date(timeIntervalSinceNow: 0.4))
+        }
+        guard Date() < deadline else { fatalError("Play YouTube in Chrome and allow Automation. Last status: " + lastFailure) }
+    } else {
+        testBridge()
+    }
+    var samples = [Double]()
+    for index in 1...(live ? 50 : 5) {
+        loop.run(until: Date(timeIntervalSinceNow: 0.4))
+        if live {
+            autoreleasepool {
+                if let raw = readChrome(), let _ = try? JSONDecoder().decode(Playback.self, from: Data(raw.utf8)) {
+                    successes += 1
+                }
+            }
+        }
+        if !live || index % 5 == 0 { samples.append(footprintMiB()) }
+    }
+    let median = samples.sorted()[samples.count / 2]
+    print(String(format: "before=%.2f median=%.2f peak_sample=%.2f delta=%.2f MiB valid_samples=%d", start, median, samples.max()!, median - start, successes))
+    if live && successes < 45 { exit(2) }
+}
+benchmark()
+exit(0)
+#endif
+
 let chromeTimer = playbackTimers.schedule(0.4, #selector(PlaybackTimers.pollChrome(_:)), repeats: true)
 app.run()
