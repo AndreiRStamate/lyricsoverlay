@@ -10,7 +10,12 @@ case "$mode" in
     *) echo "Usage: bash benchmark.sh [--setup|--live]" >&2; exit 2 ;;
 esac
 export MACOSX_DEPLOYMENT_TARGET=13.0
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/lyrics-benchmark.XXXXXXXX")"
+root="${TMPDIR:-/tmp}"
+if [[ "$mode" == --live ]]; then
+    root="$HOME/Applications"
+    mkdir -p "$root"
+fi
+scratch="$(mktemp -d "$root/lyrics-benchmark.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 for variant in AppleScript Native; do
     bundle="$scratch/$variant.app"
@@ -29,7 +34,15 @@ done
 echo "Host $(uname -m), macOS $(sw_vers -productVersion), $mode"
 order=(AppleScript Native)
 if [[ "$mode" == --setup ]]; then order+=(Native AppleScript AppleScript Native); fi
+status=0
 for variant in "${order[@]}"; do
     echo "$variant"
-    "$scratch/$variant.app/Contents/MacOS/Lyrics" "$mode"
+    if "$scratch/$variant.app/Contents/MacOS/Lyrics" "$mode"; then
+        :
+    else
+        status=$?
+        echo "$variant failed (exit $status). Its measurements are incomplete." >&2
+        if [[ "$status" -eq 130 || "$status" -eq 143 ]]; then exit "$status"; fi
+    fi
 done
+exit "$status"

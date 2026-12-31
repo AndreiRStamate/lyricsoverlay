@@ -898,17 +898,33 @@ func benchmark() {
     loop.run(until: Date(timeIntervalSinceNow: 0.5))
     let start = footprintMiB()
     var successes = 0
-    var lastFailure = "Waiting for playback"
+    var lastFailure = ""
     if live {
+        print("Waiting for Chrome playback (60s). Check for an Automation prompt.")
+        fflush(stdout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 100) {
+            print("Timed out after 100s while communicating with Chrome.")
+            exit(3)
+        }
         let deadline = Date(timeIntervalSinceNow: 60)
+        var ready = false
         while Date() < deadline {
             if let raw = readChrome() {
-                if raw.hasPrefix("{") { break }
-                lastFailure = raw
+                if raw.hasPrefix("{") { ready = true; break }
+                if raw != lastFailure {
+                    lastFailure = raw
+                    print("Chrome status: " + String(raw.prefix(350)))
+                    fflush(stdout)
+                }
             }
             loop.run(until: Date(timeIntervalSinceNow: 0.4))
         }
-        guard Date() < deadline else { fatalError("Play YouTube in Chrome and allow Automation. Last status: " + lastFailure) }
+        guard ready else {
+            print("No playback detected within 60s. Check Chrome playback and Automation access.")
+            exit(2)
+        }
+        print("Playback detected. Sampling 50 times (~20s).")
+        fflush(stdout)
     } else {
         testBridge()
     }
@@ -922,6 +938,10 @@ func benchmark() {
                 }
             }
         }
+        if live && index % 10 == 0 {
+            print("Valid playback samples: \(successes)/\(index)")
+            fflush(stdout)
+        }
         if !live || index % 5 == 0 { samples.append(footprintMiB()) }
     }
     let median = samples.sorted()[samples.count / 2]
@@ -929,8 +949,8 @@ func benchmark() {
     if live && successes < 45 { exit(2) }
 }
 benchmark()
-exit(0)
-#endif
+#else
 
 let chromeTimer = playbackTimers.schedule(0.4, #selector(PlaybackTimers.pollChrome(_:)), repeats: true)
 app.run()
+#endif
