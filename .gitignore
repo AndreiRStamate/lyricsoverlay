@@ -1,0 +1,6 @@
+/dist/
+/Lyrics
+*.app/
+*.app.backup/
+*.dSYM/
+.DS_Store

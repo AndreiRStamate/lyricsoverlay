@@ -6,6 +6,12 @@ Lyrics is a native Swift and AppKit menu bar app. It uses [LRCLIB](https://lrcli
 
 ## Install
 
+**[Download the latest release](https://github.com/AndreiRStamate/lyricsoverlay/releases/latest)** for macOS 13 or later. Choose the universal ZIP for Apple silicon and Intel. Unzip it, quit any older copy, move `Lyrics.app` to Applications, and open it. Look for the music note in the menu bar.
+
+The app is ad-hoc signed and has no Apple notarization. If macOS blocks launch, you can build it locally instead. See steps 3 and 4 below for Chrome setup with either installation method.
+
+### Build from source
+
 You need macOS 13 or later, Google Chrome, and Apple's Swift compiler. If you don't have the Xcode Command Line Tools, run `xcode-select --install` in Terminal and finish that installation first.
 
 1. [Download the source ZIP](https://github.com/AndreiRStamate/lyricsoverlay/archive/refs/heads/main.zip) and extract it in Downloads.
@@ -57,7 +63,7 @@ Logs can include video titles and IDs. Review them before sharing.
 
 ## Update or uninstall
 
-Quit Lyrics, download the latest source, and use the newly extracted folder. If it is named `lyricsoverlay-main` in Downloads, run the following command.
+For a prebuilt app, quit Lyrics and replace it with the new app from Releases. For a local build, quit Lyrics, download the latest source, and use the newly extracted folder. If it is named `lyricsoverlay-main` in Downloads, run the following command.
 
 ```bash
 bash ~/Downloads/lyricsoverlay-main/install.sh --update
@@ -65,7 +71,13 @@ bash ~/Downloads/lyricsoverlay-main/install.sh --update
 
 The installer verifies the new build before moving the old app to a timestamped `.app.backup` folder in `~/Applications`. To roll back, quit Lyrics, move the new app aside, and rename the backup to `Lyrics.app`. macOS may ask for Chrome permission again.
 
-To uninstall, quit Lyrics and move `~/Applications/Lyrics.app` to the Trash.
+To uninstall, quit Lyrics and move the installed copy of `Lyrics.app` to the Trash.
+
+## Packaging
+
+Run `bash package.sh` on macOS to build both architectures, verify the extracted app and run its self-tests. The ZIP and SHA-256 checksum go in `dist/`. The script leaves your installed app alone.
+
+For a new release, bump the version and build number in `Info.plist`. Run **Actions → Package Lyrics → Run workflow** on `main` and select **Publish**. A push changing a build input on `main` also publishes when its entire head commit message matches `Release vX.Y.Z` for the version in the plist. Other build runs only upload a test artifact.
 
 ## Performance
 

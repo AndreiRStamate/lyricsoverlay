@@ -1,0 +1,79 @@
+name: Package Lyrics
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.swift'
+      - Info.plist
+      - package.sh
+      - .github/workflows/release.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a new release using the version in Info.plist
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build, sign, unpack and test
+        run: bash package.sh
+      - id: version
+        run: echo "version=$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: Lyrics-universal
+          path: dist/Lyrics-*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: package
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.publish) ||
+       (github.event_name == 'push' && github.event.head_commit.message == format('Release v{0}', needs.package.outputs.version)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Lyrics-universal
+      - name: Verify checksum and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="Lyrics-$VERSION-universal.zip"
+          sha256sum --check "$archive.sha256"
+          cat > notes.md <<'NOTES'
+          Synced lyrics for YouTube and YouTube Music in Google Chrome. Includes Song Info, adjustable timing and Game Mode. Lyrics continue updating while the menu is open.
+
+          **macOS 13 or later · Apple silicon and Intel**
+
+          1. Download the **universal ZIP** below and double-click to extract it.
+          2. Quit any previous copy of Lyrics. Move Lyrics.app to Applications and open it.
+          3. In Chrome, enable **View → Developer → Allow JavaScript from Apple Events** and allow Lyrics to control Chrome when prompted.
+          4. Start a song and look for the music note in the menu bar.
+
+          This build is ad-hoc signed and has no Apple notarization. macOS may block the first launch. You can also build locally using the [source instructions](https://github.com/AndreiRStamate/lyricsoverlay#install).
+
+          Lyrics reads Chrome tab URLs and sends title and artist queries to LRCLIB. The checksum file is provided for verifying the ZIP.
+          NOTES
+          gh release create "v$VERSION" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Lyrics v$VERSION" --notes-file notes.md
