@@ -67,6 +67,8 @@ jobs:
           cat > notes.md <<'NOTES'
           Synced lyrics for YouTube and YouTube Music in Google Chrome. Includes Song Info, adjustable timing and Game Mode. Lyrics continue updating while the menu is open.
 
+          **New in v1.2.0** — Lyrics now uses native Apple Events to read Chrome playback. In one Apple silicon playback test, the app used about 23 MiB after warming up, down from about 35 MiB in v1.1.1. Memory use varies by Mac and session.
+
           **macOS 13 or later · Apple silicon and Intel**
 
           1. Download the **universal ZIP** below and double-click to extract it.
