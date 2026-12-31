@@ -1,11 +1,12 @@
-// Run with swift Lyrics.swift. Stop with Ctrl-C in Terminal.
+// Build with bash install.sh. The menu bar controls work without Terminal.
 // Add -game for a higher window level over full-screen games.
 // Add -debug after the filename for timestamped logs.
 // Chrome > View > Developer > Allow JavaScript from Apple Events.
 // Sends the playing YouTube or YouTube Music title and artist to LRCLIB.
-import AppKit
+@preconcurrency import AppKit
 
-let offset = 0.5 // Seconds ahead of the vocals. Set to 0 for original timing.
+UserDefaults.standard.register(defaults: ["leadSeconds": 0.5])
+var offset = UserDefaults.standard.double(forKey: "leadSeconds")
 let debugEnabled = CommandLine.arguments.dropFirst().contains("-debug")
 let clock = DateFormatter()
 clock.dateFormat = "HH:mm:ss.SSS"
@@ -184,6 +185,8 @@ struct Playback: Decodable {
 struct Match: Decodable {
     let duration: Double?
     let syncedLyrics, trackName, artistName: String?
+    var albumName: String? = nil
+    var id: Int? = nil
 }
 func normalized(_ name: String) -> String {
     name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
@@ -210,6 +213,24 @@ func selectMatch(_ hits: [Match], for song: Playback) -> Match? {
     }
     return best
 }
+func durationText(_ seconds: Double) -> String {
+    let n = Int(min(99999999, max(0, seconds)))
+    return String(format: "%d:%02d", n / 60, n % 60)
+}
+func selectionReason(_ hits: [Match], _ song: Playback) -> String {
+    if hits.isEmpty { return "No results from LRCLIB" }
+    let synced = hits.filter { $0.syncedLyrics?.isEmpty == false }
+    if synced.isEmpty { return "No synced lyrics available" }
+    let named = synced.filter {
+        normalized($0.trackName ?? "") == normalized(song.title) &&
+        normalized($0.artistName ?? "") == normalized(song.artist)
+    }
+    if named.isEmpty { return "No synced result matched both title and artist" }
+    let gaps = named.compactMap { $0.duration }.map { abs($0 - song.duration) }
+    guard let gap = gaps.min() else { return "Missing recording duration" }
+    return String(format: "Closest duration differed by %.1f s (limit under 8 s)", gap)
+}
+
 typealias Line = (time: Double, text: String)
 func parse(_ lrc: String) -> [Line] {
     var result = [Line]()
@@ -257,7 +278,19 @@ struct LyricClock {
         return wait
     }
 }
+func registerPlaybackTimer(_ timer: Timer) {
+    RunLoop.main.add(timer, forMode: .default)
+    RunLoop.main.add(timer, forMode: .eventTracking)
+}
 if CommandLine.arguments.contains("--test") {
+    // Exercise menu tracking without launching Chrome or displaying the overlay.
+    let probe = Timer(timeInterval: 0.01, repeats: false) { _ in }
+    registerPlaybackTimer(probe)
+    let deadline = Date(timeIntervalSinceNow: 1)
+    while probe.isValid && Date() < deadline {
+        _ = RunLoop.main.run(mode: .eventTracking, before: min(deadline, Date(timeIntervalSinceNow: 0.03)))
+    }
+    precondition(!probe.isValid, "Menu tracking timer did not fire")
     func current(_ lines: [Line], _ time: Double) -> String { lyricFrame(lines, time).text }
     let sample = parse("[offset:100]\n[00:04][00:01.20]First\n[00:02.30]Second\n[00:03.00]")
     precondition(sample.count == 4 && current(sample, 1) == "")
@@ -266,6 +299,12 @@ if CommandLine.arguments.contains("--test") {
     let song = Playback(id: "A", title: "Test Song", artist: "Example", time: 0, duration: 200)
     let wrong = Match(duration: 200, syncedLyrics: sample[0].text, trackName: "Test Song", artistName: "Other")
     let right = Match(duration: 203, syncedLyrics: sample[0].text, trackName: "TEST SONG!", artistName: "Example")
+    let record = #"{"id":42,"trackName":"Test Song","artistName":"Example","albumName":"Album","duration":200,"syncedLyrics":"[00:00]Test"}"#
+    let decoded = try! JSONDecoder().decode(Match.self, from: Data(record.utf8))
+    precondition(decoded.id == 42 && decoded.albumName == "Album")
+    precondition(durationText(200) == "3:20")
+    precondition(selectionReason([], song) == "No results from LRCLIB")
+    precondition(selectionReason([wrong], song).contains("title and artist"))
     precondition(selectMatch([wrong], for: song) == nil)
     precondition(selectMatch([wrong, right], for: song)?.duration == 203)
     precondition(song.key != Playback(id: "A", title: "Next", artist: "Example", time: 0, duration: 200).key)
@@ -291,27 +330,27 @@ if CommandLine.arguments.contains("--test") {
     for script in [discovery, tabReader(windowID: 1, tabID: 2)] {
         guard script.compileAndReturnError(&error) else { fatalError(String(describing: error)) }
     }
-    print("Lyrics matching, timing and AppleScript syntax passed.")
+    print("Menu timer, lyrics matching, timing and AppleScript syntax passed.")
     exit(0)
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+let overlayPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                     backing: .buffered, defer: false)
-panel.isOpaque = false
-panel.backgroundColor = .clear
-panel.hasShadow = false
-panel.ignoresMouseEvents = true
-panel.hidesOnDeactivate = false
-let gameMode = CommandLine.arguments.dropFirst().contains("-game")
-panel.level = gameMode ? .screenSaver : .floating
-panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+overlayPanel.isOpaque = false
+overlayPanel.backgroundColor = .clear
+overlayPanel.hasShadow = false
+overlayPanel.ignoresMouseEvents = true
+overlayPanel.hidesOnDeactivate = false
+var gameMode = CommandLine.arguments.dropFirst().contains("-game") || UserDefaults.standard.bool(forKey: "gameMode")
+overlayPanel.level = gameMode ? .screenSaver : .floating
+overlayPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 if #available(macOS 13.0, *) {
-    panel.collectionBehavior.insert(.canJoinAllApplications)
+    overlayPanel.collectionBehavior.insert(.canJoinAllApplications)
 }
-panel.animationBehavior = .none
-logEvent("overlay", "Game mode \(gameMode), window level \(panel.level.rawValue)")
+overlayPanel.animationBehavior = .none
+logEvent("overlay", "Game mode \(gameMode), window level \(overlayPanel.level.rawValue)")
 let label = NSTextField(wrappingLabelWithString: "")
 label.font = .systemFont(ofSize: 28, weight: .semibold)
 label.textColor = .white
@@ -323,7 +362,7 @@ shadow.shadowColor = NSColor.black
 shadow.shadowBlurRadius = 4
 shadow.shadowOffset = NSSize(width: 0, height: -1)
 label.shadow = shadow
-panel.contentView?.addSubview(label)
+overlayPanel.contentView?.addSubview(label)
 
 var lastArea = NSRect.zero
 var refreshPanel = false
@@ -334,22 +373,22 @@ let spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
 }
 func show(_ text: String) {
     let area = NSScreen.main?.visibleFrame ?? .zero
-    let needsRaise = gameMode && !text.isEmpty && (!panel.isVisible || !panel.isOnActiveSpace)
+    let needsRaise = gameMode && !text.isEmpty && (!overlayPanel.isVisible || !overlayPanel.isOnActiveSpace)
     guard text != label.stringValue || area != lastArea || refreshPanel || needsRaise else { return }
     lastArea = area
     refreshPanel = false
     label.stringValue = text
     guard !text.isEmpty, !area.isEmpty else {
-        panel.orderOut(nil)
+        overlayPanel.orderOut(nil)
         logEvent("overlay", "Hidden")
         return
     }
     let width = min(area.width * 0.9, 1100)
     let height = ceil(label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 150)).height)
     label.frame = NSRect(x: 8, y: 8, width: width, height: height)
-    panel.setFrame(NSRect(x: area.midX - width/2 - 8, y: area.maxY - height - 16 - 12,
+    overlayPanel.setFrame(NSRect(x: area.midX - width/2 - 8, y: area.maxY - height - 16 - 12,
                           width: width + 16, height: height + 16), display: true)
-    panel.orderFrontRegardless()
+    overlayPanel.orderFrontRegardless()
     logEvent("overlay", "Updated at top center, \(text.count) characters")
 }
 
@@ -360,6 +399,27 @@ var lines = [Line]()
 var request: URLSessionDataTask?
 var retry = Date.distantPast
 var lyricClock: LyricClock?
+// Keep both timers active inside AppKit's nested menu tracking loop.
+final class PlaybackTimers: NSObject {
+    private var polling = false
+    @objc func pollChrome(_ timer: Timer) {
+        guard !polling else { return }
+        polling = true
+        defer { polling = false }
+        tick()
+    }
+    @objc func advanceLine(_ timer: Timer) {
+        guard timer === lineTimer else { return }
+        renderLyrics()
+    }
+    func schedule(_ delay: Double, _ action: Selector, repeats: Bool) -> Timer {
+        let timer = Timer(timeInterval: delay, target: self, selector: action, userInfo: nil, repeats: repeats)
+        timer.fireDate = Date(timeIntervalSinceNow: delay)
+        registerPlaybackTimer(timer)
+        return timer
+    }
+}
+let playbackTimers = PlaybackTimers()
 var lineTimer: Timer?
 func stopClock() {
     lineTimer?.invalidate()
@@ -377,12 +437,18 @@ func renderLyrics() {
     show(frame.text)
     guard let next = frame.next, let delay = timing.delay(to: next, at: now) else { return }
     let remaining = now + delay - ProcessInfo.processInfo.systemUptime
-    lineTimer = Timer.scheduledTimer(withTimeInterval: max(0.001, remaining), repeats: false) { _ in
-        DispatchQueue.main.async { renderLyrics() }
-    }
+    lineTimer = playbackTimers.schedule(max(0.001, remaining), #selector(PlaybackTimers.advanceLine(_:)), repeats: false)
 }
+var latestPlayback: Playback?
+var chosenLyrics: Match?
+var matchStatus = "Waiting for playback"
+var resultCount: Int?
 var lastLoaded: Playback?
 func clearTrack() {
+    latestPlayback = nil
+    chosenLyrics = nil
+    resultCount = nil
+    matchStatus = "Waiting for playback"
     pending = []
     if !track.isEmpty {
         lookupID = UUID()
@@ -394,6 +460,9 @@ func clearTrack() {
 }
 func load(_ song: Playback) {
     lastLoaded = song
+    chosenLyrics = nil
+    resultCount = nil
+    matchStatus = "Searching LRCLIB…"
     lookupID = UUID()
     let token = lookupID
     request?.cancel()
@@ -409,21 +478,27 @@ func load(_ song: Playback) {
     request = URLSession.shared.dataTask(with: query) { data, response, error in
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let hits = data.flatMap { try? JSONDecoder().decode([Match].self, from: $0) }
-        DispatchQueue.main.async {
+        RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
+            defer { lyricsMenu.refreshIfOpen() }
             guard token == lookupID, song.key == track, (error as? URLError)?.code != .cancelled else { return }
             guard (200..<300).contains(status), let hits = hits else {
                 let reason = error?.localizedDescription ?? ((200..<300).contains(status) ? "Invalid JSON" : "Request failed")
                 logEvent("LRCLIB", "HTTP \(status) • \(reason). Retrying in 30s.")
+                matchStatus = "Lookup failed • retrying in 30 seconds"
                 retry = Date().addingTimeInterval(30)
                 return
             }
             logEvent("LRCLIB", "HTTP \(status) • \(hits.count) results")
+            resultCount = hits.count
             guard let best = selectMatch(hits, for: song) else {
+                matchStatus = selectionReason(hits, song)
                 logEvent("match", "No synced title and artist match within 8s. Overlay hidden.")
                 return
             }
             logEvent("match", "Accepted \(song.q) for video \(song.id)")
+            chosenLyrics = best
             lines = parse(best.syncedLyrics ?? "")
+            matchStatus = lines.isEmpty ? "No usable timestamps" : "Title and artist matched • closest duration"
             renderLyrics()
             logEvent("lyrics", lines.isEmpty ? "No usable timestamps" : "Loaded \(lines.count) lines, first at \(lines[0].time)s")
         }
@@ -431,17 +506,197 @@ func load(_ song: Playback) {
     request?.resume()
 }
 
+final class LyricsMenu: NSObject, NSMenuDelegate {
+    let infoMenu = NSMenu(title: "Song Info")
+    var infoText = ""
+    private var infoOpen = false
+    private var infoRows = [NSMenuItem]()
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let menu = NSMenu()
+    let status = NSMenuItem(title: "Waiting for Chrome", action: nil, keyEquivalent: "")
+    let timing = NSMenu()
+    var paused = false
+
+    override init() {
+        super.init()
+        if let icon = NSImage(systemSymbolName: "music.note", accessibilityDescription: "Lyrics") {
+            icon.isTemplate = true
+            item.button?.image = icon
+        } else {
+            item.button?.title = "♫"
+        }
+        item.button?.toolTip = "Lyrics"
+        menu.autoenablesItems = false
+        status.isEnabled = false
+        menu.addItem(status)
+        let info = NSMenuItem(title: "Song Info", action: nil, keyEquivalent: "")
+        infoMenu.autoenablesItems = false
+        // Preserve the copy action and menu item identities while the pointer is over them.
+        for index in 0..<16 {
+            let entry = infoMenu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+            entry.isEnabled = false
+            entry.isHidden = index > 0
+            infoRows.append(entry)
+        }
+        infoMenu.addItem(.separator())
+        let copy = infoMenu.addItem(withTitle: "Copy Song Info", action: #selector(copySongInfo(_:)), keyEquivalent: "")
+        copy.target = self
+        infoMenu.delegate = self
+        info.submenu = infoMenu
+        menu.addItem(info)
+        menu.addItem(.separator())
+        add("Pause Lyrics", #selector(togglePause(_:)))
+        let game = add("Game Mode", #selector(toggleGame(_:)))
+        game.state = gameMode ? .on : .off
+        let lead = NSMenuItem(title: "Show Lyrics Early", action: nil, keyEquivalent: "")
+        for ms in [0, 250, 500, 750, 1000] {
+            let name = ms == 0 ? "On time" : "\(ms) ms"
+            let choice = timing.addItem(withTitle: name, action: #selector(setLead(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.tag = ms
+            choice.state = offset == Double(ms) / 1000 ? .on : .off
+        }
+        lead.submenu = timing
+        menu.addItem(lead)
+        menu.addItem(.separator())
+        add("Chrome Setup…", #selector(setupHelp(_:)))
+        add("Quit Lyrics", #selector(quitLyrics(_:)), key: "q")
+        item.menu = menu
+    }
+    @discardableResult
+    func add(_ name: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let entry = menu.addItem(withTitle: name, action: action, keyEquivalent: key)
+        entry.target = self
+        return entry
+    }
+    func update(_ text: String) {
+        let short = text.replacingOccurrences(of: "\n", with: " ")
+        status.title = short.count > 52 ? String(short.prefix(51)) + "…" : short
+        status.toolTip = text
+    }
+    func menuWillOpen(_ requested: NSMenu) {
+        if requested === infoMenu { infoOpen = true }
+    }
+    func menuDidClose(_ requested: NSMenu) {
+        if requested === infoMenu { infoOpen = false }
+    }
+    func menuNeedsUpdate(_ requested: NSMenu) {
+        if requested === infoMenu { refreshInfo() }
+    }
+    func refreshIfOpen() {
+        if infoOpen { refreshInfo() }
+    }
+    private func refreshInfo() {
+        var rows = [String]()
+        func row(_ value: String, heading: Bool = false) {
+            let text = value.replacingOccurrences(of: "\n", with: " ")
+            let index = rows.count
+            rows.append(text)
+            guard index < infoRows.count else { return }
+            let entry = infoRows[index]
+            if entry.isHidden { entry.isHidden = false }
+            if entry.toolTip == text && (entry.attributedTitle != nil) == heading { return }
+            let short = text.count > 58 ? String(text.prefix(57)) + "…" : text
+            entry.toolTip = text
+            entry.title = short
+            entry.attributedTitle = heading ? NSAttributedString(string: short, attributes: [
+                .font: NSFont.boldSystemFont(ofSize: 13), .foregroundColor: NSColor.labelColor]) : nil
+        }
+        if let song = latestPlayback, song.key == track, lyricClock != nil {
+            let source = song.source ?? "player"
+            row(source.hasPrefix("YouTube Music") ? "YouTube Music" : "YouTube", heading: true)
+            row(song.title)
+            row(song.artist)
+            row("\(durationText(song.time)) / \(durationText(song.duration))   •   \(String(format: "%g", song.rate ?? 1))×")
+            if !song.id.hasPrefix("music:") { row("Video ID   \(song.id)") }
+            row("Metadata   \(source)")
+            row("LRCLIB", heading: true)
+            if let hit = chosenLyrics {
+                row(hit.trackName ?? "Unknown title")
+                row(hit.artistName ?? "Unknown artist")
+                if let album = hit.albumName, !album.isEmpty { row("Album   \(album)") }
+                if let id = hit.id { row("Record ID   \(id)") }
+                if let length = hit.duration {
+                    let delta = String(format: "%+.1f", length - song.duration)
+                    row("\(durationText(length))   •   \(delta) s vs. video")
+                }
+                let timed = lines.filter { !$0.text.isEmpty }.count
+                row("\(timed) timed lines   •   \(Int((offset * 1000).rounded())) ms early")
+            }
+            if let count = resultCount { row("Search results   \(count)") }
+            row(matchStatus)
+        } else {
+            row("No active song", heading: true)
+            row(pending.isEmpty ? status.title : "Waiting for the track to settle…")
+        }
+        infoText = rows.joined(separator: "\n")
+        for entry in infoRows.dropFirst(rows.count) where !entry.isHidden { entry.isHidden = true }
+    }
+    @objc func copySongInfo(_ sender: NSMenuItem) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(infoText, forType: .string)
+    }
+    @objc func togglePause(_ sender: NSMenuItem) {
+        paused.toggle()
+        sender.title = paused ? "Resume Lyrics" : "Pause Lyrics"
+        if paused {
+            cachedTab = nil
+            clearTrack()
+            lastLoaded = nil
+            report("Lyrics paused")
+        } else {
+            idleTicks = 0
+            report("Looking for playback…")
+            tick()
+        }
+    }
+    @objc func toggleGame(_ sender: NSMenuItem) {
+        gameMode.toggle()
+        UserDefaults.standard.set(gameMode, forKey: "gameMode")
+        sender.state = gameMode ? .on : .off
+        overlayPanel.level = gameMode ? .screenSaver : .floating
+        refreshPanel = true
+        renderLyrics()
+    }
+    @objc func setLead(_ sender: NSMenuItem) {
+        offset = Double(sender.tag) / 1000
+        UserDefaults.standard.set(offset, forKey: "leadSeconds")
+        for choice in timing.items { choice.state = choice === sender ? .on : .off }
+        renderLyrics()
+    }
+    @objc func setupHelp(_ sender: NSMenuItem) {
+        let alert = NSAlert()
+        alert.messageText = "Connect Lyrics to Chrome"
+        alert.informativeText = """
+        In Chrome, enable View → Developer → Allow JavaScript from Apple Events.
+
+        Start a song on YouTube or YouTube Music. Allow Lyrics to control Google Chrome when macOS asks. You can review this in System Settings → Privacy & Security → Automation.
+
+        Lyrics reads tab URLs to find playback and sends title and artist searches to LRCLIB. Regular YouTube videos can also trigger a search. Pause Lyrics to stop checking Chrome.
+        """
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+    @objc func quitLyrics(_ sender: NSMenuItem) {
+        clearTrack()
+        NSApp.terminate(nil)
+    }
+}
+let lyricsMenu = LyricsMenu()
+
 var lastState = ""
 var nextReport = Date.distantPast
 func report(_ state: String) {
     if state != lastState {
         logEvent("Chrome", state)
+        lyricsMenu.update(state.contains("-1743") ? "Chrome access denied — see Chrome Setup" : state)
         lastState = state
         nextReport = .distantPast
     }
 }
 func tick() {
-    guard let raw = readChrome() else { return }
+    guard !lyricsMenu.paused, let raw = readChrome() else { return }
+    defer { lyricsMenu.refreshIfOpen() }
     if raw.hasPrefix("{") {
         updatePlayback(raw)
         return
@@ -459,7 +714,7 @@ func updatePlayback(_ raw: String) {
             report("Switching music: previous metadata still present for \(song.id)")
             return
         }
-        report("Playing \(song.id) via \(song.source ?? "unknown") • \(song.q)")
+        report("\(song.artist) — \(song.title)")
         // A playlist can update the URL, player and title on different ticks.
         if song.key != track && song.key != pending {
             logEvent("switch", "Clearing lyrics, waiting for stable metadata: \(song.id) • \(song.q)")
@@ -469,6 +724,7 @@ func updatePlayback(_ raw: String) {
         }
         pending = []
         if song.key != track || Date() >= retry { load(song) }
+        latestPlayback = song
         let timing = LyricClock(song)
         lyricClock = timing
         renderLyrics()
@@ -477,7 +733,7 @@ func updatePlayback(_ raw: String) {
             let index = lines.lastIndex(where: { $0.time <= time }).map { $0 + 1 } ?? 0
             logEvent("sync", String(format: "%.1fs / %.1fs • %.2fx • line %d of %d", song.time, song.duration, timing.moving ? timing.rate : 0, index, lines.count))
             if !label.stringValue.isEmpty {
-                logEvent("overlay", "Display \(panel.screen?.localizedName ?? "?"), active Space \(panel.isOnActiveSpace), visible to macOS \(panel.occlusionState.contains(.visible))")
+                logEvent("overlay", "Display \(overlayPanel.screen?.localizedName ?? "?"), active Space \(overlayPanel.isOnActiveSpace), visible to macOS \(overlayPanel.occlusionState.contains(.visible))")
             }
             nextReport = Date().addingTimeInterval(5)
         }
@@ -488,8 +744,6 @@ func updatePlayback(_ raw: String) {
         stopClock()
     }
 }
-logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Ctrl-C to quit")
-Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { _ in
-    DispatchQueue.main.async { tick() }
-}
+logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Quit from the menu bar")
+let chromeTimer = playbackTimers.schedule(0.4, #selector(PlaybackTimers.pollChrome(_:)), repeats: true)
 app.run()
