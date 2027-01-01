@@ -14,6 +14,125 @@ func logEvent(_ source: String, _ detail: String) {
     guard debugEnabled else { return }
     print("[\(clock.string(from: Date()))] [\(source)] \(detail)")
 }
+// Local diagnostics. Only fixed labels, timings, counts and resource usage enter this log.
+func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
+func ms(_ seconds: Double) -> Int { Int((seconds * 1000).rounded()) }
+
+struct RollingLog {
+    let file: URL
+    let limit: Int
+    func append(_ line: String) throws {
+        let bytes = Data((line + "\n").utf8)
+        guard bytes.count <= limit / 2 else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: file.path) {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: file, options: .atomic)
+            return
+        }
+        let handle = try FileHandle(forUpdating: file)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        if size + UInt64(bytes.count) > UInt64(limit) {
+            try handle.seek(toOffset: size - UInt64(limit / 2))
+            let tail = try handle.read(upToCount: limit / 2) ?? Data()
+            var retained = Data(tail.drop(while: { $0 != 10 }).dropFirst())
+            retained.append(bytes)
+            try retained.write(to: file, options: .atomic)
+        } else {
+            try handle.write(contentsOf: bytes)
+        }
+    }
+}
+
+final class PerformanceLog: @unchecked Sendable {
+    static let shared = PerformanceLog()
+    private let queue = DispatchQueue(label: "Lyrics.Diagnostics", qos: .utility)
+    private let log = RollingLog(file: FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/Lyrics Test/Performance.txt"), limit: 512 * 1024)
+    private let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+    private var sampler: DispatchSourceTimer?
+    private var previous: (time: Double, cpu: Double, memory: Double)?
+    private var lastReport = 0.0
+    private var failure: String?
+    func record(_ message: String) {
+        let date = Date()
+        queue.async { [self] in
+            do {
+                try log.append(stamp.string(from: date) + "  " + message)
+                failure = nil
+            } catch { failure = error.localizedDescription }
+        }
+    }
+    func slow(_ label: String, _ seconds: Double) {
+        if seconds >= 0.1 { record("\(label) \(ms(seconds)) ms") }
+    }
+    func start() {
+        record("Session started | local time | CPU and footprint cover Lyrics Test only")
+        queue.async { [self] in
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.sample() }
+            sampler = timer
+            timer.resume()
+        }
+    }
+    private func sample() {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return }
+        let cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+            + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let status = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return }
+        let memory = Double(info.phys_footprint) / 1048576
+        let now = uptime()
+        defer { previous = (now, cpu, memory) }
+        guard let old = previous, now > old.time else { return }
+        let percent = 100 * (cpu - old.cpu) / (now - old.time)
+        if percent >= 10 || abs(memory - old.memory) >= 2 || now - lastReport >= 30 {
+            record(String(format: "Lyrics CPU %.1f%% over %.2f s | footprint %.1f MiB (%+.1f)", percent, now - old.time, memory, memory - old.memory))
+            lastReport = now
+        }
+    }
+    func open() {
+        queue.async { [self] in
+            let file = log.file
+            let error = failure
+            DispatchQueue.main.async {
+                if error == nil && NSWorkspace.shared.open(file) { return }
+                let alert = NSAlert()
+                alert.messageText = "Could not open diagnostics"
+                alert.informativeText = error ?? file.path
+                alert.runModal()
+            }
+        }
+    }
+}
+
+func testDiagnostics() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let log = RollingLog(file: folder.appendingPathComponent("test.txt"), limit: 128)
+    for i in 1...100 { try log.append("test event \(i)") }
+    let data = try Data(contentsOf: log.file)
+    let text = String(decoding: data, as: UTF8.self)
+    precondition(data.count <= 128 && text.hasSuffix("test event 100\n"))
+    precondition(text.split(separator: "\n").allSatisfy { $0.hasPrefix("test event ") })
+    print("Diagnostics rotation and complete record checks passed.")
+}
+
 let reader = #"""
 (() => {
   const url = new URL(location.href);
@@ -111,6 +230,8 @@ struct ChromeEvents {
         self.send = send
     }
     static func deliver(_ event: AE) throws -> AE {
+        let start = uptime()
+        defer { PerformanceLog.shared.slow(event.eventID == code("ExJa") ? "Chrome JavaScript" : "Chrome property request", uptime() - start) }
         let reply = try event.sendEvent(options: [.waitForReply, .canInteract], timeout: 2)
         let number = reply.paramDescriptor(forKeyword: code("errn"))?.int32Value ?? 0
         guard number == 0, let result = reply.paramDescriptor(forKeyword: code("----")) else {
@@ -181,6 +302,7 @@ final class ChromeReader: @unchecked Sendable {
             let start = ProcessInfo.processInfo.systemUptime
             let raw = autoreleasepool { self.readChrome(pid) }
             let elapsed = ProcessInfo.processInfo.systemUptime - start
+            PerformanceLog.shared.slow("Chrome poll total", elapsed)
             RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
                 completion(raw, elapsed)
             }
@@ -208,6 +330,8 @@ final class ChromeReader: @unchecked Sendable {
                 }
             }
             cachedTab = nil
+            let scanStart = uptime()
+            defer { PerformanceLog.shared.slow("Chrome tab scan", uptime() - scanStart) }
             let (raw, tab) = try bridge.discover()
             if let tab = tab {
                 cachedTab = (bridge.pid, tab)
@@ -372,6 +496,7 @@ func registerPlaybackTimer(_ timer: Timer) {
     RunLoop.main.add(timer, forMode: .eventTracking)
 }
 if CommandLine.arguments.contains("--test") {
+    try! testDiagnostics()
     // Exercise menu tracking without launching Chrome or displaying the overlay.
     let probe = Timer(timeInterval: 0.01, repeats: false) { _ in }
     registerPlaybackTimer(probe)
@@ -458,6 +583,8 @@ let spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
     DispatchQueue.main.async { refreshPanel = true }
 }
 func show(_ text: String) {
+    let start = uptime()
+    defer { PerformanceLog.shared.slow("Overlay update", uptime() - start) }
     let area = NSScreen.main?.visibleFrame ?? .zero
     let needsRaise = gameMode && !text.isEmpty && (!overlayPanel.isVisible || !overlayPanel.isOnActiveSpace)
     guard text != label.stringValue || area != lastArea || refreshPanel || needsRaise else { return }
@@ -559,11 +686,16 @@ func load(_ song: Playback) {
     var query = URLRequest(url: url.url!, timeoutInterval: 12)
     query.setValue("TinyLyrics/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
     logEvent("LRCLIB", "Searching for \(song.q) (\(song.duration)s)")
+    let sent = uptime()
+    PerformanceLog.shared.record("Lyrics lookup started")
     request = URLSession.shared.dataTask(with: query) { data, response, error in
+        let received = uptime()
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let hits = data.flatMap { try? JSONDecoder().decode([Match].self, from: $0) }
+        let decoded = uptime()
         let selected = hits.flatMap { selectMatch($0, for: song) }
         let prepared = selected.map { parse($0.syncedLyrics ?? "") } ?? []
+        PerformanceLog.shared.record("Lookup HTTP \(status) | wait \(ms(received - sent)) ms | JSON \(ms(decoded - received)) ms | match and parse \(ms(uptime() - decoded)) ms")
         RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
             defer { lyricsMenu.refreshIfOpen() }
             guard token == lookupID, song.key == track, (error as? URLError)?.code != .cancelled else { return }
@@ -645,6 +777,7 @@ final class LyricsMenu: NSObject, NSMenuDelegate {
         lead.submenu = timing
         menu.addItem(lead)
         menu.addItem(.separator())
+        add("Diagnostics…", #selector(openDiagnostics(_:)))
         add("Chrome Setup…", #selector(setupHelp(_:)))
         add("Quit Lyrics", #selector(quitLyrics(_:)), key: "q")
         item.menu = menu
@@ -724,6 +857,7 @@ final class LyricsMenu: NSObject, NSMenuDelegate {
     }
     @objc func togglePause(_ sender: NSMenuItem) {
         paused.toggle()
+        PerformanceLog.shared.record(paused ? "Paused" : "Resumed")
         sender.title = paused ? "Resume Lyrics" : "Pause Lyrics"
         if paused {
             resetReader()
@@ -737,6 +871,7 @@ final class LyricsMenu: NSObject, NSMenuDelegate {
     }
     @objc func toggleGame(_ sender: NSMenuItem) {
         gameMode.toggle()
+        PerformanceLog.shared.record("Game Mode \(gameMode ? "on" : "off")")
         UserDefaults.standard.set(gameMode, forKey: "gameMode")
         sender.state = gameMode ? .on : .off
         overlayPanel.level = gameMode ? .screenSaver : .floating
@@ -748,6 +883,9 @@ final class LyricsMenu: NSObject, NSMenuDelegate {
         UserDefaults.standard.set(offset, forKey: "leadSeconds")
         for choice in timing.items { choice.state = choice === sender ? .on : .off }
         renderLyrics()
+    }
+    @objc func openDiagnostics(_ sender: NSMenuItem) {
+        PerformanceLog.shared.open()
     }
     @objc func setupHelp(_ sender: NSMenuItem) {
         let alert = NSAlert()
@@ -813,7 +951,9 @@ func handleChrome(_ raw: String) {
 }
 func updatePlayback(_ raw: String) {
     do {
+        let started = uptime()
         let song = try JSONDecoder().decode(Playback.self, from: Data(raw.utf8))
+        PerformanceLog.shared.slow("Playback JSON", uptime() - started)
         if song.repeatsPreviousMetadata(lastLoaded) {
             clearTrack()
             report("Switching music: previous metadata still present for \(song.id)")
@@ -822,6 +962,7 @@ func updatePlayback(_ raw: String) {
         report("\(song.artist) — \(song.title)")
         // A playlist can update the URL, player and title on different ticks.
         if song.key != track && song.key != pending {
+            PerformanceLog.shared.record("Track change detected")
             logEvent("switch", "Clearing lyrics, waiting for stable metadata: \(song.id) • \(song.q)")
             clearTrack()
             pending = song.key
@@ -850,5 +991,20 @@ func updatePlayback(_ raw: String) {
     }
 }
 logEvent("start", "Top center • offset \(offset)s • polling every 0.4s (1.2s idle) • Quit from the menu bar")
+PerformanceLog.shared.start()
+PerformanceLog.shared.record("Game Mode \(gameMode ? "on" : "off")")
+// A single outstanding probe avoids accumulating callbacks while the UI is blocked.
+let heartbeat = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Lyrics.Heartbeat", qos: .utility))
+let probeSlot = DispatchSemaphore(value: 1)
+heartbeat.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(10))
+heartbeat.setEventHandler {
+    guard probeSlot.wait(timeout: .now()) == .success else { return }
+    let start = uptime()
+    RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
+        probeSlot.signal()
+        PerformanceLog.shared.slow("Main loop delay", uptime() - start)
+    }
+}
+heartbeat.resume()
 let chromeTimer = playbackTimers.schedule(0.4, #selector(PlaybackTimers.pollChrome(_:)), repeats: true)
 app.run()

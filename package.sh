@@ -8,7 +8,7 @@ version=$(plutil -extract CFBundleShortVersionString raw -o - Info.plist)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/lyrics.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-app="$work/Lyrics.app"
+app="$work/Lyrics Test.app"
 bin="$app/Contents/MacOS/Lyrics"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
 cp Info.plist "$app/Contents/"
@@ -21,10 +21,10 @@ chmod 755 "$bin"
 xcrun swift Icon.swift "$work/Lyrics.iconset"
 iconutil -c icns "$work/Lyrics.iconset" -o "$app/Contents/Resources/Lyrics.icns"
 codesign --force --sign - --timestamp=none "$app"
-archive="Lyrics-$version-universal.zip"
+archive="Lyrics-Test-$version-universal.zip"
 ditto -c -k --keepParent "$app" "$work/$archive"
 ditto -x -k "$work/$archive" "$work/check"
-extracted="$work/check/Lyrics.app"
+extracted="$work/check/Lyrics Test.app"
 codesign --verify --strict --all-architectures --verbose "$extracted"
 xcrun lipo -archs "$extracted/Contents/MacOS/Lyrics"
 xcrun lipo "$extracted/Contents/MacOS/Lyrics" -verify_arch arm64 x86_64
