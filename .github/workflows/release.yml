@@ -1,7 +1,7 @@
 name: Package Lyrics
 on:
   push:
-    branches: [main]
+    branches: [main, fix/song-change-stalls]
     paths:
       - '*.swift'
       - Info.plist

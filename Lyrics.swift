@@ -162,41 +162,72 @@ struct ChromeEvents {
         return (state ?? "No YouTube or YouTube Music tab", nil)
     }
 }
-var cachedTab: (pid: pid_t, tab: AE)?
-var idleTicks = 0
-func readChrome() -> String? {
-    if idleTicks > 0 { idleTicks -= 1; return nil }
-    guard let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
-        .first(where: { !$0.isTerminated }) else {
-        cachedTab = nil
-        idleTicks = 2
-        return "Chrome is closed"
+// Keep a known tab through short playlist transitions. A sustained idle state
+// must still allow discovery of playback in a different tab.
+func keepTab(_ raw: String, misses: inout Int) -> Bool {
+    if raw.hasPrefix("{") || raw == "Seeking" { misses = 0; return true }
+    misses += 1
+    return misses <= 3
+}
+
+// All mutable reader state and Apple Event descriptors stay on this queue.
+final class ChromeReader: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "Lyrics.Chrome", qos: .utility)
+    func reset() {
+        queue.async { [self] in cachedTab = nil; idleTicks = 0; misses = 0 }
     }
-    let bridge = ChromeEvents(pid: chrome.processIdentifier)
-    do {
-        if let cached = cachedTab, cached.pid == bridge.pid {
-            do {
-                if let raw = try bridge.evaluate(cached.tab), raw.hasPrefix("{") || raw == "Seeking" { return raw }
-            } catch let error as NSError where error.code == -1728 || error.code == -1719 {
-                // A tab or window disappeared between polls.
+    func poll(_ pid: pid_t?, completion: @escaping @Sendable (String?, Double) -> Void) {
+        queue.async { [self] in
+            let start = ProcessInfo.processInfo.systemUptime
+            let raw = autoreleasepool { self.readChrome(pid) }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
+                completion(raw, elapsed)
             }
         }
-        cachedTab = nil
-        let (raw, tab) = try bridge.discover()
-        if let tab = tab {
-            cachedTab = (bridge.pid, tab)
-            logEvent("cache", "Following Chrome tab")
-        } else { idleTicks = 2 }
-        return raw
-    } catch {
-        cachedTab = nil
-        idleTicks = 2
-        return "Chrome automation (\((error as NSError).code)) • \(error.localizedDescription)"
+    }
+    private var cachedTab: (pid: pid_t, tab: AE)?
+    private var idleTicks = 0
+    private var misses = 0
+    private func readChrome(_ pid: pid_t?) -> String? {
+        if idleTicks > 0 { idleTicks -= 1; return nil }
+        guard let pid = pid else {
+            cachedTab = nil
+            idleTicks = 2
+            return "Chrome is closed"
+        }
+        let bridge = ChromeEvents(pid: pid)
+        do {
+            if let cached = cachedTab, cached.pid == bridge.pid {
+                do {
+                    if let raw = try bridge.evaluate(cached.tab), keepTab(raw, misses: &misses) {
+                        return raw
+                    }
+                } catch let error as NSError where error.code == -1728 || error.code == -1719 {
+                    // A tab or window disappeared between polls.
+                }
+            }
+            cachedTab = nil
+            let (raw, tab) = try bridge.discover()
+            if let tab = tab {
+                cachedTab = (bridge.pid, tab)
+                misses = 0
+            } else { idleTicks = 2 }
+            return raw
+        } catch {
+            cachedTab = nil
+            idleTicks = 2
+            return "Chrome automation (\((error as NSError).code)) • \(error.localizedDescription)"
+        }
     }
 }
 
 // Exercise the same descriptor construction with in-memory replies, without Chrome access.
 func testBridge() {
+    var misses = 0
+    for _ in 1...3 { precondition(keepTab("Switching videos", misses: &misses)) }
+    precondition(!keepTab("Paused", misses: &misses))
+    precondition(keepTab("{}", misses: &misses) && misses == 0)
     let pid = ProcessInfo.processInfo.processIdentifier
     let stub = ChromeEvents(pid: pid)
     let window = stub.spec("cwin", "ID  ", AE(string: "12"), in: AE.null())
@@ -430,6 +461,7 @@ func show(_ text: String) {
     let area = NSScreen.main?.visibleFrame ?? .zero
     let needsRaise = gameMode && !text.isEmpty && (!overlayPanel.isVisible || !overlayPanel.isOnActiveSpace)
     guard text != label.stringValue || area != lastArea || refreshPanel || needsRaise else { return }
+    let forceRaise = refreshPanel
     lastArea = area
     refreshPanel = false
     label.stringValue = text
@@ -441,9 +473,10 @@ func show(_ text: String) {
     let width = min(area.width * 0.9, 1100)
     let height = ceil(label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 150)).height)
     label.frame = NSRect(x: 8, y: 8, width: width, height: height)
-    overlayPanel.setFrame(NSRect(x: area.midX - width/2 - 8, y: area.maxY - height - 16 - 12,
-                          width: width + 16, height: height + 16), display: true)
-    overlayPanel.orderFrontRegardless()
+    let frame = NSRect(x: area.midX - width/2 - 8, y: area.maxY - height - 16 - 12,
+                       width: width + 16, height: height + 16)
+    if overlayPanel.frame != frame { overlayPanel.setFrame(frame, display: false) }
+    if !overlayPanel.isVisible || needsRaise || forceRaise { overlayPanel.orderFrontRegardless() }
     logEvent("overlay", "Updated at top center, \(text.count) characters")
 }
 
@@ -456,11 +489,7 @@ var retry = Date.distantPast
 var lyricClock: LyricClock?
 // Keep both timers active inside AppKit's nested menu tracking loop.
 final class PlaybackTimers: NSObject {
-    private var polling = false
     @objc func pollChrome(_ timer: Timer) {
-        guard !polling else { return }
-        polling = true
-        defer { polling = false }
         tick()
     }
     @objc func advanceLine(_ timer: Timer) {
@@ -533,6 +562,8 @@ func load(_ song: Playback) {
     request = URLSession.shared.dataTask(with: query) { data, response, error in
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let hits = data.flatMap { try? JSONDecoder().decode([Match].self, from: $0) }
+        let selected = hits.flatMap { selectMatch($0, for: song) }
+        let prepared = selected.map { parse($0.syncedLyrics ?? "") } ?? []
         RunLoop.main.perform(inModes: [.default, .eventTracking, .modalPanel]) {
             defer { lyricsMenu.refreshIfOpen() }
             guard token == lookupID, song.key == track, (error as? URLError)?.code != .cancelled else { return }
@@ -545,14 +576,14 @@ func load(_ song: Playback) {
             }
             logEvent("LRCLIB", "HTTP \(status) • \(hits.count) results")
             resultCount = hits.count
-            guard let best = selectMatch(hits, for: song) else {
+            guard let best = selected else {
                 matchStatus = selectionReason(hits, song)
                 logEvent("match", "No synced title and artist match within 8s. Overlay hidden.")
                 return
             }
             logEvent("match", "Accepted \(song.q) for video \(song.id)")
             chosenLyrics = best
-            lines = parse(best.syncedLyrics ?? "")
+            lines = prepared
             matchStatus = lines.isEmpty ? "No usable timestamps" : "Title and artist matched • closest duration"
             renderLyrics()
             logEvent("lyrics", lines.isEmpty ? "No usable timestamps" : "Loaded \(lines.count) lines, first at \(lines[0].time)s")
@@ -695,12 +726,11 @@ final class LyricsMenu: NSObject, NSMenuDelegate {
         paused.toggle()
         sender.title = paused ? "Resume Lyrics" : "Pause Lyrics"
         if paused {
-            cachedTab = nil
+            resetReader()
             clearTrack()
             lastLoaded = nil
             report("Lyrics paused")
         } else {
-            idleTicks = 0
             report("Looking for playback…")
             tick()
         }
@@ -749,8 +779,28 @@ func report(_ state: String) {
         nextReport = .distantPast
     }
 }
+let chromeReader = ChromeReader()
+var readPending = false
+var readerGeneration = 0
+func resetReader() {
+    readerGeneration += 1
+    chromeReader.reset()
+}
 func tick() {
-    guard !lyricsMenu.paused, let raw = readChrome() else { return }
+    guard !lyricsMenu.paused, !readPending else { return }
+    readPending = true
+    let generation = readerGeneration
+    let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+        .first(where: { !$0.isTerminated })?.processIdentifier
+    chromeReader.poll(pid) { raw, seconds in
+        readPending = false
+        guard generation == readerGeneration, !lyricsMenu.paused else { return }
+        if seconds > 0.1 { logEvent("slow", "Chrome poll took \(Int(seconds * 1000)) ms") }
+        guard let raw = raw else { return }
+        handleChrome(raw)
+    }
+}
+func handleChrome(_ raw: String) {
     defer { lyricsMenu.refreshIfOpen() }
     if raw.hasPrefix("{") {
         updatePlayback(raw)
@@ -793,7 +843,7 @@ func updatePlayback(_ raw: String) {
             nextReport = Date().addingTimeInterval(5)
         }
     } catch {
-        cachedTab = nil
+        resetReader()
         pending = []
         report("Cannot decode playback data: \(error)")
         stopClock()
